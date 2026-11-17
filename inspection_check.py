@@ -539,7 +539,60 @@ def score_record_table_for_row(table, row: pd.Series) -> int:
     return score
 
 
+def record_title_key(text: str) -> str:
+    """
+    把抽查表名稱 / 表頭標題化成比對用的核心名稱，例如
+    「連續護欄工程抽查紀錄表編號：B06」與目錄的「連續護欄工程抽查紀錄表」都變成「連續護欄」。
+    """
+    t = re.sub(r"\s+", "", normalize_text(str(text or "")))
+    t = re.sub(r"編號[:：]?[A-Z]\d{2}.*$", "", t, flags=re.IGNORECASE)
+    t = re.sub(r"^[A-Z]\d{2}", "", t, flags=re.IGNORECASE)
+    for word in ["抽查紀錄表", "工程", "施工"]:
+        t = t.replace(word, "")
+    return t
+
+
+def record_form_segments(table) -> list[tuple[int, str, str]]:
+    """
+    找出表格裡每一張抽查表的起始列、編號、標題核心名稱。
+    回傳 [(起始列, 編號, 標題核心名稱), ...]。
+    """
+    rows = list(table._tbl.tr_lst)
+    row_texts = ["".join(t.text or "" for t in tr.iter(qn("w:t"))) for tr in rows]
+
+    segments: list[tuple[int, str, str]] = []
+    for i, text in enumerate(row_texts):
+        m = FORM_CODE_RE.search(text)
+        if not m:
+            continue
+        start = i
+        title_text = text[:m.start()]
+        # 標題若獨立在「編號」列的上一列，也算同一張表
+        if i > 0 and "抽查紀錄表" in row_texts[i - 1] and not FORM_CODE_RE.search(row_texts[i - 1]):
+            start = i - 1
+            if not record_title_key(title_text):
+                title_text = row_texts[i - 1]
+        segments.append((start, m.group(1).upper(), record_title_key(title_text)))
+    return segments
+
+
+def selected_record_name_key(row: pd.Series) -> str:
+    name = str(row.get("抽查表名稱", "") or record_work_item_name_from_label(str(row.get("抽查表工項", ""))) or "")
+    return record_title_key(name)
+
+
 def find_selected_record_table_in_doc(doc, row: pd.Series):
+    # 先依名稱找：附錄二本文表頭的「編號」可能與目錄不一致
+    # （例如目錄 B08 連續護欄，本文表頭卻寫編號：B06），以名稱為準。
+    name_key = selected_record_name_key(row)
+    if name_key:
+        name_matches = [
+            table for table in doc.tables
+            if any(seg[2] == name_key for seg in record_form_segments(table))
+        ]
+        if name_matches:
+            return max(name_matches, key=lambda t: score_record_table_for_row(t, row))
+
     best_table = None
     best_score = -9999
 
@@ -563,7 +616,7 @@ def selected_record_code(row: pd.Series) -> str:
     return str(row.get("抽查表編號", "") or record_work_item_code_from_label(str(row.get("抽查表工項", ""))) or "").strip().upper()
 
 
-def trim_table_to_selected_form(table, code: str) -> None:
+def trim_table_to_selected_form(table, code: str, name_key: str = "") -> None:
     """
     附錄二裡的抽查表若彼此緊貼（中間沒有空行），Word 會把它們併成同一個表格，
     例如 B03～B10 全在一個表格裡。這時只保留所選編號那一段的列：
@@ -571,29 +624,24 @@ def trim_table_to_selected_form(table, code: str) -> None:
     表格裡只有一張抽查表時不做任何處理。
     """
     code = str(code or "").strip().upper()
-    if not code:
+    if not code and not name_key:
         return
 
     tbl = table._tbl
     rows = list(tbl.tr_lst)
-    row_texts = ["".join(t.text or "" for t in tr.iter(qn("w:t"))) for tr in rows]
+    segments = record_form_segments(table)
 
-    starts: list[tuple[int, str]] = []
-    for i, text in enumerate(row_texts):
-        m = FORM_CODE_RE.search(text)
-        if m:
-            start = i
-            # 標題若獨立在「編號」列的上一列，也算同一張表
-            if i > 0 and "抽查紀錄表" in row_texts[i - 1] and not FORM_CODE_RE.search(row_texts[i - 1]):
-                start = i - 1
-            starts.append((start, m.group(1).upper()))
-
-    if len(starts) <= 1:
+    if len(segments) <= 1:
         return
 
-    for n, (start, form_code) in enumerate(starts):
-        if form_code == code:
-            end = starts[n + 1][0] if n + 1 < len(starts) else len(rows)
+    # 名稱相符的那一段優先；找不到才用編號。
+    target_index = next((n for n, seg in enumerate(segments) if name_key and seg[2] == name_key), None)
+    if target_index is None:
+        target_index = next((n for n, seg in enumerate(segments) if code and seg[1] == code), None)
+
+    for n, (start, _form_code, _title) in enumerate(segments):
+        if n == target_index:
+            end = segments[n + 1][0] if n + 1 < len(segments) else len(rows)
             for tr in rows[:start] + rows[end:]:
                 tbl.remove(tr)
             return
@@ -1241,7 +1289,7 @@ def create_record_words(
 
         if first_table is not None:
             keep_only_table_in_document(out_doc, first_table)
-            trim_table_to_selected_form(first_table, selected_record_code(first_row))
+            trim_table_to_selected_form(first_table, selected_record_code(first_row), selected_record_name_key(first_row))
             fill_selected_record_table(first_table, first_row)
             optimize_record_table_output_layout(out_doc, first_table)
             preserved_first_table = True
@@ -1256,7 +1304,7 @@ def create_record_words(
 
         apply_source_table_section_to_doc(out_doc, source_table)
         new_table = append_table_xml(out_doc, source_table._tbl)
-        trim_table_to_selected_form(new_table, selected_record_code(row))
+        trim_table_to_selected_form(new_table, selected_record_code(row), selected_record_name_key(row))
         fill_selected_record_table(new_table, row)
         optimize_record_table_output_layout(out_doc, new_table)
 
@@ -2395,6 +2443,101 @@ def add_repeated_photo_header(doc, project: str, location: str) -> None:
     set_run_font_kai(r2)
 
 
+PHOTO_DATE_RE = re.compile(r"日\s*期\s*[：:]\s*([^\n]*)")
+
+
+def reorder_photo_pages_by_date(doc) -> None:
+    """
+    接續既有工程抽查照片 Word 時，把舊頁面與新頁面合在一起依日期排序。
+    每一頁 = 抬頭段落（工程抽查照片／工程名稱／施工地點）＋ 照片表格。
+    同一天：舊頁面在前、新頁面在後。
+    只要文件結構認不出來（例如有其他文字、分節符號、頁面讀不到日期），就完全不動。
+    """
+    body = doc._body._element
+    sect_tag = qn("w:sectPr")
+    children = [c for c in body if c.tag != sect_tag]
+
+    def para_info(el):
+        text = "".join(t.text or "" for t in el.iter(qn("w:t"))).strip()
+        has_drawing = any(True for _ in el.iter(qn("w:drawing"))) or any(True for _ in el.iter(qn("w:pict")))
+        p_pr = el.find(qn("w:pPr"))
+        has_sect = p_pr is not None and p_pr.find(sect_tag) is not None
+        has_page_break = any(b.get(qn("w:type")) == "page" for b in el.iter(qn("w:br")))
+        return text, has_drawing, has_sect, has_page_break
+
+    def is_header_text(text: str) -> bool:
+        return text == "工程抽查照片" or text.startswith(("工程名稱", "施工地點", "分項工程"))
+
+    pages: list[tuple[int, list]] = []
+    pending: list = []
+    page_break_para = None
+    trailing: list = []
+
+    for el in children:
+        if el.tag == qn("w:tbl"):
+            row_texts = ["".join(t.text or "" for t in tr.iter(qn("w:t"))) for tr in el.findall(qn("w:tr"))]
+            date_value = 99999999
+            for text in row_texts:
+                m = PHOTO_DATE_RE.search(text)
+                if m and m.group(1).strip():
+                    date_value = roc_date_sort_value(m.group(1))
+                    break
+            if date_value == 99999999:
+                return
+            pages.append((date_value, pending + [el]))
+            pending = []
+            trailing = []
+        elif el.tag == qn("w:p"):
+            text, has_drawing, has_sect, has_page_break = para_info(el)
+            if has_drawing or has_sect:
+                return
+            if text:
+                if not is_header_text(text):
+                    return
+                pending.append(el)
+            elif has_page_break:
+                if page_break_para is None:
+                    page_break_para = el
+                trailing.append(el)
+            elif pending:
+                pending.append(el)
+            else:
+                trailing.append(el)
+        else:
+            return
+
+    if pending or len(pages) < 2 or page_break_para is None:
+        return
+
+    dates = [d for d, _ in pages]
+    if dates == sorted(dates):
+        return
+
+    sorted_pages = sorted(enumerate(pages), key=lambda item: (item[1][0], item[0]))
+
+    for el in children:
+        body.remove(el)
+
+    sect_pr = body.find(sect_tag)
+
+    def append_el(el):
+        if sect_pr is not None:
+            body.insert(body.index(sect_pr), el)
+        else:
+            body.append(el)
+
+    for n, (_orig_idx, (_date, elements)) in enumerate(sorted_pages):
+        if n > 0:
+            append_el(deepcopy(page_break_para))
+        for el in elements:
+            append_el(el)
+
+    # 文件最後保留原本結尾的空白段落（不含分頁符號，避免多出空白頁）。
+    for el in trailing:
+        if not para_info(el)[3]:
+            append_el(el)
+
+
 def create_photo_word(df: pd.DataFrame, output_file_name: str = '', base_photo_word_bytes: bytes | None = None) -> dict[str, Any]:
     from docx import Document
     from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -2517,6 +2660,9 @@ def create_photo_word(df: pd.DataFrame, output_file_name: str = '', base_photo_w
                     doc.add_picture(prepare_image(Path(str(photo_row.get("照片路徑", ""))), int(photo_row.get("旋轉角度", 0) or 0)))
 
             page_count += 1
+
+    if append_to_existing:
+        reorder_photo_pages_by_date(doc)
 
     file_name = make_labeled_download_name(output_file_name, "工程抽查照片")
     compact_photo_word_spacing(doc)
