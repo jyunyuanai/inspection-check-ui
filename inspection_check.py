@@ -2091,6 +2091,29 @@ def safe_output_name(name: str, default_name: str = "工程抽查照片_UI版") 
     return text
 
 
+HUALIEN_TOWNSHIPS = [
+    f"花蓮縣{name}"
+    for name in (
+        "花蓮市", "鳳林鎮", "玉里鎮", "新城鄉", "吉安鄉", "壽豐鄉", "光復鄉",
+        "豐濱鄉", "瑞穗鄉", "富里鄉", "秀林鄉", "萬榮鄉", "卓溪鄉",
+    )
+]
+OUTPUT_MONTHS = [f"{m}月" for m in range(1, 13)]
+OUTPUT_HALVES = ["上", "下", "整月"]
+
+
+def make_output_file_prefix(month: str | None, half: str | None) -> str:
+    """
+    月份＋上/下/整月 組成檔名開頭，例如 11月上、11月下、11月。
+    沒選月份時回傳空字串（沿用預設檔名）。
+    """
+    if not month:
+        return ""
+    if half in ("上", "下"):
+        return f"{month}{half}"
+    return month
+
+
 def make_labeled_download_name(user_prefix: str, label: str, suffix: str = ".docx") -> str:
     prefix = safe_output_name(user_prefix, "").strip()
     label = safe_output_name(label, "Word").strip()
@@ -3440,12 +3463,8 @@ def main() -> None:
 
     if "project_name" not in st.session_state:
         st.session_state["project_name"] = ""
-    if "project_location" not in st.session_state:
-        st.session_state["project_location"] = ""
     if "project_contractor" not in st.session_state:
         st.session_state["project_contractor"] = ""
-    if "output_file_name" not in st.session_state:
-        st.session_state["output_file_name"] = ""
 
     with st.sidebar:
         st.header("工程資料")
@@ -3454,23 +3473,39 @@ def main() -> None:
             placeholder="請輸入本案工程名稱，例如：哈拉灣溪橋下游右岸改善二期工程",
             key="project_name",
         )
-        location = st.text_input(
+        location = st.selectbox(
             "施工地點 / 分項工程",
-            placeholder="請輸入本案位置，例如：花蓮縣玉里鎮",
+            HUALIEN_TOWNSHIPS,
+            index=None,
+            placeholder="請選擇花蓮縣鄉鎮市",
             key="project_location",
-        )
+        ) or ""
         contractor = st.text_input(
             "施工廠商",
             placeholder="請輸入施工廠商名稱",
             key="project_contractor",
         )
         st.divider()
-        output_file_name = st.text_input(
-            "檔案名稱",
-            placeholder="",
-            help="可留空；空白時會自動使用工程抽查照片與抽查紀錄表作為檔名。",
-            key="output_file_name",
-        )
+        name_month_col, name_half_col = st.columns(2)
+        with name_month_col:
+            output_month = st.selectbox(
+                "檔案名稱",
+                OUTPUT_MONTHS,
+                index=None,
+                placeholder="月份",
+                help="可留空；空白時會自動使用工程抽查照片與抽查紀錄表作為檔名。",
+                key="output_month",
+            )
+        with name_half_col:
+            output_half = st.selectbox(
+                "上半月／下半月",
+                OUTPUT_HALVES,
+                index=None,
+                placeholder="上/下",
+                label_visibility="hidden",
+                key="output_half",
+            )
+        output_file_name = make_output_file_prefix(output_month, output_half)
 
         clear_clicked = st.button(
             "開始新案件／清空暫存與輸出",
@@ -3610,7 +3645,7 @@ def main() -> None:
             project_value = str(st.session_state.get("project_name", "") or project or "").strip()
             location_value = str(st.session_state.get("project_location", "") or location or "").strip()
             contractor_value = str(st.session_state.get("project_contractor", "") or contractor or "").strip()
-            output_name_value = str(st.session_state.get("output_file_name", "") or output_file_name or "").strip()
+            output_name_value = str(output_file_name or "").strip()
 
             def first_filled_value(col: str) -> str:
                 # 照片資料中第一個非空白的值；沒有則回傳空字串。
