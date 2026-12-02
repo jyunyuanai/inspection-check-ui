@@ -2114,6 +2114,24 @@ def make_output_file_prefix(month: str | None, half: str | None) -> str:
     return month
 
 
+def selected_output_month_range(today: date | None = None) -> tuple[date, date] | None:
+    """
+    依左側檔案名稱選的月份，回傳該月第一天與最後一天。
+    年份取最近一次的那個月：選的月份比今天的月份大，就是去年。
+    沒選月份時回傳 None。
+    """
+    month_text = str(st.session_state.get("output_month") or "")
+    m = re.fullmatch(r"(\d{1,2})月", month_text)
+    if not m:
+        return None
+    month = int(m.group(1))
+    today = today or date.today()
+    year = today.year if month <= today.month else today.year - 1
+    first = date(year, month, 1)
+    next_first = date(year + 1, 1, 1) if month == 12 else date(year, month + 1, 1)
+    return first, date.fromordinal(next_first.toordinal() - 1)
+
+
 def make_labeled_download_name(user_prefix: str, label: str, suffix: str = ".docx") -> str:
     prefix = safe_output_name(user_prefix, "").strip()
     label = safe_output_name(label, "Word").strip()
@@ -3171,10 +3189,18 @@ def render_photo_slot(edited: pd.DataFrame, row_idx: int, slot_key: str) -> pd.D
         # 直接使用 Streamlit 原生日期欄位：點日期欄位會開月曆，選完日期就立即套用。
         # 日期欄位不再預設今天，避免使用者忘記手動選白板日期時
         # 誤用今天日期；欄位留空會強制使用者自己選擇。
+        # 左側檔案名稱選了月份時，月曆直接開在那個月份，只能選那個月的日期。
+        # 照片已經有其他月份的日期時不限制，避免舊資料被擋住。
+        month_range = selected_output_month_range()
+        range_kwargs: dict[str, Any] = {}
+        if month_range and (default_pick is None or month_range[0] <= default_pick <= month_range[1]):
+            range_kwargs = {"min_value": month_range[0], "max_value": month_range[1]}
+
         picked_date = st.date_input(
             "日期",
             value=default_pick,
             key=f"{key_base}_date_picker_direct",
+            **range_kwargs,
         )
         date_value = date_to_roc_text(picked_date) if picked_date else ""
 
