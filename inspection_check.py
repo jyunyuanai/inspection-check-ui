@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import uuid
 import zipfile
-from copy import deepcopy
+from copy import copy, deepcopy
 from datetime import datetime, date
 from pathlib import Path
 from typing import Any
@@ -2675,6 +2675,176 @@ def create_photo_word(df: pd.DataFrame, output_file_name: str = '', base_photo_w
     }
 
 
+PHOTO_EXCEL_TEMPLATE_NAME = "工程抽查照片.xlsx"
+# 樣板裡第一個照片區塊的列：日期、檢查項目、設計值/實測值、照片
+EXCEL_BLOCK_TEMPLATE_ROWS = (4, 5, 6, 7)
+EXCEL_PHOTO_AREA_PT = (513.0, 285.0)   # A~L 欄總寬、照片列高（點）
+EXCEL_COLUMN_WIDTH_PT = 42.75          # A~L 每欄寬（點）
+
+
+def create_photo_excel(df: pd.DataFrame, output_file_name: str = '') -> dict[str, Any]:
+    """
+    工程抽查照片 Excel 版，排版與 Word 相同：
+    - 排序、分頁與 Word 相同（同一天放同一頁，一頁最多 2 張，單數時下半格留空白欄位）
+    - 設計值、實測值都空時，該列不輸出
+    - 每頁上方的「工程抽查照片／工程名稱／施工地點」用列印標題重複
+    使用 工程抽查照片樣板/工程抽查照片.xlsx 的格式。
+    """
+    from openpyxl import load_workbook
+    from openpyxl.drawing.image import Image as XLImage
+    from openpyxl.drawing.spreadsheet_drawing import AnchorMarker, TwoCellAnchor
+    from openpyxl.worksheet.pagebreak import Break, RowBreak
+
+    template = PHOTO_TEMPLATE_DIR / PHOTO_EXCEL_TEMPLATE_NAME
+    if not template.exists():
+        raise RuntimeError(f"找不到工程抽查照片 Excel 樣板：{template.name}")
+    if df.empty:
+        raise ValueError("沒有任何要輸出的照片。")
+
+    wb = load_workbook(str(template))
+    ws = wb.worksheets[0]
+
+    project = str(df.iloc[0].get("工程名稱", "") or "")
+    location = str(df.iloc[0].get("施工地點", "") or "")
+    ws["C2"] = project
+    ws["C3"] = location
+
+    max_col = 13  # A~M（M 欄放照片序號，不在列印範圍內）
+    kinds = ["date", "item", "value", "photo"]
+    row_styles = {}
+    row_heights = {}
+    for kind, r in zip(kinds, EXCEL_BLOCK_TEMPLATE_ROWS):
+        row_styles[kind] = [copy(ws.cell(row=r, column=c)._style) for c in range(1, max_col + 1)]
+        row_heights[kind] = ws.row_dimensions[r].height
+    labels = {
+        "date": ws.cell(row=EXCEL_BLOCK_TEMPLATE_ROWS[0], column=1).value or "日期：",
+        "item": ws.cell(row=EXCEL_BLOCK_TEMPLATE_ROWS[1], column=1).value or "檢查項目：",
+        "design": ws.cell(row=EXCEL_BLOCK_TEMPLATE_ROWS[2], column=1).value or "設計值：",
+        "actual": ws.cell(row=EXCEL_BLOCK_TEMPLATE_ROWS[2], column=7).value or "實測值：",
+    }
+
+    # 清掉樣板裡的範例區塊，從第 4 列開始重新排。
+    first_block_row = EXCEL_BLOCK_TEMPLATE_ROWS[0]
+    for rng in list(ws.merged_cells.ranges):
+        if rng.min_row >= first_block_row:
+            ws.unmerge_cells(str(rng))
+    for r in range(first_block_row, ws.max_row + 1):
+        for c in range(1, max_col + 1):
+            ws.cell(row=r, column=c).value = None
+        ws.row_dimensions[r].height = None
+
+    merges = {
+        "date": [(1, 2), (3, 12)],
+        "item": [(1, 2), (3, 12)],
+        "value": [(1, 2), (3, 6), (7, 8), (9, 12)],
+        "photo": [(1, 12)],
+    }
+
+    def write_row(r: int, kind: str, values: dict[int, Any]) -> None:
+        for c in range(1, max_col + 1):
+            cell = ws.cell(row=r, column=c)
+            cell._style = copy(row_styles[kind][c - 1])
+            cell.value = values.get(c)
+        ws.row_dimensions[r].height = row_heights[kind]
+        for c1, c2 in merges[kind]:
+            ws.merge_cells(start_row=r, start_column=c1, end_row=r, end_column=c2)
+
+    def add_photo(r: int, photo_row: pd.Series) -> None:
+        # 與 Word 相同的旋轉；Excel 不加白底，直接等比例縮放後置中。
+        src = safe_open_image(Path(str(photo_row.get("照片路徑", ""))))
+        rotate_angle = normalize_rotation(int(photo_row.get("旋轉角度", 0) or 0))
+        if rotate_angle:
+            src = src.rotate(-rotate_angle, expand=True)
+        if src.mode != "RGB":
+            src = src.convert("RGB")
+        src.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+        img_stream = BytesIO()
+        src.save(img_stream, "JPEG", quality=92)
+        img_stream.seek(0)
+        src_w, src_h = src.size
+        img = XLImage(img_stream)
+
+        area_w_pt, area_h_pt = EXCEL_PHOTO_AREA_PT
+        scale = min((area_w_pt - 8) / src_w, (area_h_pt - 6) / src_h)
+        w_pt, h_pt = src_w * scale, src_h * scale
+        off_x = (area_w_pt - w_pt) / 2
+        off_y = (area_h_pt - h_pt) / 2
+
+        def col_marker(x_pt: float) -> tuple[int, int]:
+            col_index = min(int(x_pt // EXCEL_COLUMN_WIDTH_PT), 11)
+            return col_index, int((x_pt - col_index * EXCEL_COLUMN_WIDTH_PT) * 12700)
+
+        c1, c1_off = col_marker(off_x)
+        c2, c2_off = col_marker(off_x + w_pt)
+        img.width, img.height = int(w_pt * 96 / 72), int(h_pt * 96 / 72)
+        # 與參考 Excel 相同使用 TwoCellAnchor（照片頭尾都固定在同一列照片格內），列印時才不會位移。
+        img.anchor = TwoCellAnchor(
+            editAs="oneCell",
+            _from=AnchorMarker(col=c1, colOff=c1_off, row=r - 1, rowOff=int(off_y * 12700)),
+            to=AnchorMarker(col=c2, colOff=c2_off, row=r - 1, rowOff=int((off_y + h_pt) * 12700)),
+        )
+        ws.add_image(img)
+
+    # 與 Word 相同的排序與分頁
+    rows = list(sort_for_word_output(df).iterrows())
+    grouped_rows: list[list[pd.Series]] = []
+    current_key = None
+    for _idx, row in rows:
+        key = photo_word_page_group_key(row)
+        if current_key is None or key != current_key:
+            grouped_rows.append([])
+        grouped_rows[-1].append(row)
+        current_key = key
+
+    r = first_block_row
+    photo_no = 0
+    ws.row_breaks = RowBreak()
+    for group in grouped_rows:
+        for start in range(0, len(group), 2):
+            chunk = group[start:start + 2]
+            for photo_row in chunk:
+                photo_no += 1
+                design_text = str(photo_row.get("設計值", "") or "").strip()
+                actual_text = str(photo_row.get("實測值", "") or "").strip()
+                write_row(r, "date", {1: labels["date"], 3: str(photo_row.get("日期", "") or "")})
+                r += 1
+                write_row(r, "item", {1: labels["item"], 3: str(photo_row.get("檢查項目", "") or "")})
+                r += 1
+                if design_text or actual_text:
+                    write_row(r, "value", {
+                        1: labels["design"] if design_text else None,
+                        3: design_text or None,
+                        7: labels["actual"] if actual_text else None,
+                        9: actual_text or None,
+                    })
+                    r += 1
+                write_row(r, "photo", {13: photo_no})
+                add_photo(r, photo_row)
+                r += 1
+            if len(chunk) == 1:
+                # 只有一張照片時，下半格保留空白欄位，方便日後手動補。
+                write_row(r, "date", {1: labels["date"]})
+                r += 1
+                write_row(r, "item", {1: labels["item"]})
+                r += 1
+                write_row(r, "value", {1: labels["design"], 7: labels["actual"]})
+                r += 1
+                write_row(r, "photo", {})
+                r += 1
+            ws.row_breaks.append(Break(id=r - 1))
+
+    last_row = r - 1
+    ws.print_area = f"A1:L{last_row}"
+    ws.print_title_rows = "1:3"
+
+    bio = BytesIO()
+    wb.save(bio)
+    return {
+        "file_name": make_labeled_download_name(output_file_name, "工程抽查照片", ".xlsx"),
+        "data": bio.getvalue(),
+    }
+
+
 def roc_text_to_date(value: str) -> date:
     """
     日期解析支援：
@@ -3066,7 +3236,12 @@ def render_photo_card_editor(df: pd.DataFrame, project: str = '', location: str 
     return edited
 
 
-def set_last_generated_words(photo_word: dict[str, Any], record_words: list[dict[str, Any]], missing_record_templates: list[str]) -> None:
+def set_last_generated_words(
+    photo_word: dict[str, Any],
+    record_words: list[dict[str, Any]],
+    missing_record_templates: list[str],
+    photo_excel: dict[str, Any] | None = None,
+) -> None:
     """
     產出後只把 Word bytes 存在 session_state 供下載。
     不再把 Word 寫進「輸出」資料夾。
@@ -3075,6 +3250,7 @@ def set_last_generated_words(photo_word: dict[str, Any], record_words: list[dict
         "photo_word": photo_word or {},
         "record_words": list(record_words or []),
         "missing_record_templates": list(missing_record_templates or []),
+        "photo_excel": photo_excel or {},
         "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
 
@@ -3099,7 +3275,7 @@ def render_last_generated_word_downloads() -> None:
     if not has_photo and not valid_records:
         return
 
-    st.success(f"已完成 Word 輸出。{created_at}")
+    st.success(f"已完成輸出。{created_at}")
 
     if has_photo:
         st.download_button(
@@ -3111,6 +3287,20 @@ def render_last_generated_word_downloads() -> None:
             on_click="ignore",
             width="stretch",
         )
+
+    photo_excel = info.get("photo_excel", {}) or {}
+    if photo_excel.get("data") and photo_excel.get("file_name"):
+        st.download_button(
+            "下載 工程抽查照片 Excel",
+            data=photo_excel["data"],
+            file_name=photo_excel["file_name"],
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key=f"download_photo_excel_{photo_excel['file_name']}",
+            on_click="ignore",
+            width="stretch",
+        )
+    elif photo_excel.get("error"):
+        st.warning(f"工程抽查照片 Excel 產出失敗（Word 不受影響）：{photo_excel['error']}")
 
     if valid_records:
         st.write("已選工項抽查紀錄表 Word：")
@@ -3399,7 +3589,7 @@ def main() -> None:
         make_words = st.button("產出 Word", type="primary", width="stretch")
 
     with c3:
-        st.caption("本版只輸出 Word，不產生 Excel / ZIP。")
+        st.caption("輸出 Word，另附工程抽查照片 Excel。")
 
     if make_words:
         if photo_count == 0:
@@ -3458,7 +3648,13 @@ def main() -> None:
                     )
                     missing_record_templates = missing_selected_record_templates(edited)
 
-                    set_last_generated_words(photo_word, record_words, missing_record_templates)
+                    # Excel 另外產出；失敗時只提示，不影響 Word。
+                    try:
+                        photo_excel = create_photo_excel(edited, output_name_value)
+                    except Exception as excel_error:
+                        photo_excel = {"error": str(excel_error)}
+
+                    set_last_generated_words(photo_word, record_words, missing_record_templates, photo_excel)
 
                 except Exception as e:
                     st.error(f"產出失敗：{e}")
