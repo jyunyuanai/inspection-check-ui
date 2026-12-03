@@ -422,25 +422,34 @@ def photo_word_work_item_label(row: pd.Series) -> str:
 
 def photo_word_page_group_key(row: pd.Series) -> tuple:
     """
-    工程抽查照片 Word 頁面分組規則：
-    - 同日期：放同一頁，最多兩張（不同工項也放在一起）
-    - 不同日期：分不同頁
-    同一天內的照片順序由 sort_for_photo_output 決定（照畫面上的照片編號順序）。
+    工程抽查照片 Word / Excel 頁面分組規則：
+    - 同日期＋同抽查表工項：放同一頁，最多兩張
+    - 不同日期或不同工項：分不同頁
+    同一天內的照片順序由 sort_for_photo_output 決定。
     """
     date_text = str(row.get("日期", "") or "").strip()
-    return (roc_date_sort_value(date_text), date_text)
+    return (roc_date_sort_value(date_text), date_text, photo_word_work_item_label(row))
 
 
 def sort_for_photo_output(df: pd.DataFrame) -> pd.DataFrame:
     """
-    工程抽查照片（Word / Excel）排序：
+    工程抽查照片（Word / Excel）與抽查紀錄表排序：
     1. 日期由早到晚
-    2. 同一天照畫面上的照片編號順序（#1、#2、#3…），不依工項重排
+    2. 同一天：同工項的照片排在一起，工項先後照畫面上第一次出現的順序
+    3. 同一天同工項：照畫面上的照片編號順序（#1、#2、#3…）
     """
     out = df.copy()
     out["_日期排序"] = out["日期"].apply(roc_date_sort_value)
-    out = out.sort_values(["_日期排序"], kind="mergesort")
-    return out.drop(columns=["_日期排序"])
+    first_seen: dict[tuple, int] = {}
+    group_order: list[int] = []
+    for date_value, (_idx, row) in zip(out["_日期排序"], out.iterrows()):
+        key = (date_value, photo_word_work_item_label(row))
+        if key not in first_seen:
+            first_seen[key] = len(first_seen)
+        group_order.append(first_seen[key])
+    out["_工項先後"] = group_order
+    out = out.sort_values(["_日期排序", "_工項先後"], kind="mergesort")
+    return out.drop(columns=["_日期排序", "_工項先後"])
 
 
 def sort_for_word_output(df: pd.DataFrame) -> pd.DataFrame:
