@@ -1251,7 +1251,8 @@ def create_record_words(
     if df.empty:
         return []
 
-    selected = sort_for_word_output(df)
+    # 與照片相同：日期由早到晚，同一天照畫面上的照片編號順序（哪個工項先出現，那張表就在前面）。
+    selected = sort_for_photo_output(df)
     rows_to_output = []
     seen_unique_keys: set[tuple[str, str]] = set()
     # 同一份樣板 Word 只開一次，不必每個工項都重新讀檔。
