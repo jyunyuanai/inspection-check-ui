@@ -2726,7 +2726,7 @@ EXCEL_COLUMN_WIDTH_PT = 42.75          # A~L 每欄寬（點）
 def create_photo_excel(df: pd.DataFrame, output_file_name: str = '') -> dict[str, Any]:
     """
     工程抽查照片 Excel 版，排版與 Word 相同：
-    - 排序、分頁與 Word 相同（同一天放同一頁，一頁最多 2 張，單數時下半格留空白欄位）
+    - 排序、分頁與 Word 相同（同一天放同一頁，一頁最多 2 張）；單數時不留空白欄位
     - 設計值、實測值都空時，該列不輸出
     - 每頁上方的「工程抽查照片／工程名稱／施工地點」用列印標題重複
     使用 工程抽查照片樣板/工程抽查照片.xlsx 的格式。
@@ -2862,16 +2862,7 @@ def create_photo_excel(df: pd.DataFrame, output_file_name: str = '') -> dict[str
                 write_row(r, "photo", {13: photo_no})
                 add_photo(r, photo_row)
                 r += 1
-            if len(chunk) == 1:
-                # 只有一張照片時，下半格保留空白欄位，方便日後手動補。
-                write_row(r, "date", {1: labels["date"]})
-                r += 1
-                write_row(r, "item", {1: labels["item"]})
-                r += 1
-                write_row(r, "value", {1: labels["design"], 7: labels["actual"]})
-                r += 1
-                write_row(r, "photo", {})
-                r += 1
+            # 只有一張照片時不補空白欄位，這一頁就只放這一張。
             ws.row_breaks.append(Break(id=r - 1))
 
     last_row = r - 1
