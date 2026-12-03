@@ -425,10 +425,22 @@ def photo_word_page_group_key(row: pd.Series) -> tuple:
     工程抽查照片 Word 頁面分組規則：
     - 同日期：放同一頁，最多兩張（不同工項也放在一起）
     - 不同日期：分不同頁
-    同一天內的照片順序由 sort_for_word_output 決定（依工項排序，相同工項會相鄰）。
+    同一天內的照片順序由 sort_for_photo_output 決定（照畫面上的照片編號順序）。
     """
     date_text = str(row.get("日期", "") or "").strip()
     return (roc_date_sort_value(date_text), date_text)
+
+
+def sort_for_photo_output(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    工程抽查照片（Word / Excel）排序：
+    1. 日期由早到晚
+    2. 同一天照畫面上的照片編號順序（#1、#2、#3…），不依工項重排
+    """
+    out = df.copy()
+    out["_日期排序"] = out["日期"].apply(roc_date_sort_value)
+    out = out.sort_values(["_日期排序"], kind="mergesort")
+    return out.drop(columns=["_日期排序"])
 
 
 def sort_for_word_output(df: pd.DataFrame) -> pd.DataFrame:
@@ -2633,7 +2645,7 @@ def create_photo_word(df: pd.DataFrame, output_file_name: str = '', base_photo_w
         set_paragraph_font_kai(p_location)
         template_tbl_xml = None
 
-    rows = list(sort_for_word_output(df).iterrows())
+    rows = list(sort_for_photo_output(df).iterrows())
 
     grouped_rows: list[list[tuple[Any, pd.Series]]] = []
     current_group: list[tuple[Any, pd.Series]] = []
@@ -2827,7 +2839,7 @@ def create_photo_excel(df: pd.DataFrame, output_file_name: str = '') -> dict[str
         ws.add_image(img)
 
     # 與 Word 相同的排序與分頁
-    rows = list(sort_for_word_output(df).iterrows())
+    rows = list(sort_for_photo_output(df).iterrows())
     grouped_rows: list[list[pd.Series]] = []
     current_key = None
     for _idx, row in rows:
