@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import hmac
 import os
 import re
@@ -272,6 +273,32 @@ def natural_sort_text(value: str) -> str:
             out_parts.append(part.lower())
 
     return "".join(out_parts)
+
+
+PHOTO_PROJECT_NAME_RE = re.compile(r"^\s*\d+\s*-\s*(.+?)_工地照片_")
+
+
+def project_name_from_photo_filename(file_name: str) -> str:
+    """
+    工地照片檔名格式：「40-秀林鄉和仁野溪(花縣DF025)不安定土砂災害復建工程_工地照片_照片_160529_544273.jpg」
+    取出開頭編號「40-」之後、「_工地照片_」之前的工程名稱；不是這種格式就回傳空字串。
+    """
+    m = PHOTO_PROJECT_NAME_RE.match(Path(str(file_name or "")).name)
+    return m.group(1).strip() if m else ""
+
+
+def apply_pending_project_name() -> None:
+    """
+    照片拖入時從檔名取得的工程名稱，要在左側「工程名稱」欄位建立前才能寫入。
+    只在欄位空白、或目前內容也是之前從照片檔名自動帶入時才填，不蓋掉使用者自己打的名稱。
+    """
+    pending = st.session_state.pop("pending_project_name", "")
+    if not pending:
+        return
+    current = str(st.session_state.get("project_name", "") or "").strip()
+    if not current or current == st.session_state.get("auto_project_name"):
+        st.session_state["project_name"] = pending
+        st.session_state["auto_project_name"] = pending
 
 
 def parse_date_from_text(text: str) -> str:
@@ -2999,13 +3026,16 @@ def append_uploaded_photo_to_df(uploaded_file: Any, project: str, location: str,
     # （例如 20260701_...），不可以拿來當白板日期，否則會每張都變成今天。
     original_upload_name = str(getattr(uploaded_file, "name", "") or "")
     date_from_original_name = parse_date_from_text(original_upload_name)
+    project_from_name = project_name_from_photo_filename(original_upload_name)
+    if project_from_name:
+        st.session_state["pending_project_name"] = project_from_name
 
     rows = []
     for path in paths:
         rows.append({
             "照片檔名": path.name,
             "照片路徑": str(path),
-            "工程名稱": project or "",
+            "工程名稱": project or project_from_name or "",
             "施工地點": location or "",
             "施工廠商": st.session_state.get("project_contractor", ""),
             "日期": date_from_original_name,
@@ -3145,6 +3175,298 @@ def render_empty_grid_ui(project: str = '', location: str = '') -> None:
     )
 
 
+# ===== 減少打字：選單、記憶、複製上一張 =====
+
+# 細項與設計值的常用選項（選單沒有的都可以直接打字新增）
+ITEM_DETAIL_PRESETS = [
+    "高度", "寬度", "長度", "厚度", "深度",
+    "主筋間距", "副筋間距", "保護層", "搭接長度", "墊塊間距",
+]
+DESIGN_VALUE_PRESETS = [
+    "D13@20cm", "D13@25cm", "D13@30cm",
+    "D16@20cm", "D16@25cm", "D16@30cm",
+    "保護層≥5cm", "搭接≧15cm",
+    "6mm*15cm*15cm", "9mm*15cm*15cm",
+]
+DIMENSION_NAMES = ["長", "寬", "高"]
+DIMENSION_UNITS = ["cm", "m"]
+MEMORY_LIMIT = 100
+MEMORY_STORAGE_KEY = "inspection_check_memory_v1"
+
+_ITEM_PHASE_RE = re.compile(
+    r"^(施工(前|中|後)?階段|是|否|施工前|施工中|施工後|施工完成|施工完成後|材料|材料進場|進場|完工|完成後|其他|項次|\d+)$"
+)
+_ITEM_HEADER_RE = re.compile(r"抽查(工程)?項目|管理項目|檢查項目")
+_ITEM_END_RE = re.compile(r"缺失複查|監造主管|抽查結果[：:]|備註")
+
+
+def _form_row_cells(tr) -> list[str]:
+    cells: list[str] = []
+    for tc in tr.iter(qn("w:tc")):
+        text = " ".join("".join(t.text or "" for t in p.iter(qn("w:t"))) for p in tc.iter(qn("w:p")))
+        text = " ".join(text.split())
+        if text and text not in cells:
+            cells.append(text)
+    return cells
+
+
+def _clean_form_item(text: str) -> str:
+    t = re.sub(r"[（(]?\s*(檢驗)?停留點\s*[)）]?", "", text)
+    t = re.sub(r"^\s*[\d０-９]+\s*[.、．)]\s*", "", t)
+    return " ".join(t.split()).strip(" ：:")
+
+
+def form_items_from_table(table, code: str = "") -> list[str]:
+    """
+    讀出單張抽查表「抽查工程項目」欄的項目名稱，例如 基礎放樣、模板組立、鋼筋綁紮。
+    多張表黏在同一個表格時，只讀所選編號那一段。
+    """
+    rows = list(table._tbl.tr_lst)
+    start, end = 0, len(rows)
+    if code:
+        segments = record_form_segments(table)
+        for i, (seg_start, seg_code, _key) in enumerate(segments):
+            if seg_code == code:
+                start = seg_start
+                end = segments[i + 1][0] if i + 1 < len(segments) else len(rows)
+                break
+
+    items: list[str] = []
+    in_body = False
+    for tr in rows[start:end]:
+        cells = _form_row_cells(tr)
+        joined = " ".join(cells)
+        if not in_body:
+            if _ITEM_HEADER_RE.search(joined):
+                in_body = True
+            continue
+        if _ITEM_END_RE.search(joined):
+            break
+        rest = [c for c in cells if not _ITEM_PHASE_RE.match(c.replace(" ", ""))]
+        if len(rest) < 2:
+            continue
+        item = _clean_form_item(rest[0])
+        if item and len(item) <= 25 and item not in items:
+            items.append(item)
+    return items
+
+
+@st.cache_data(show_spinner=False, max_entries=256)
+def record_form_items(template_path: str, label: str, _mtime: float = 0.0) -> list[str]:
+    """所選抽查表工項的抽查項目清單；讀不到就回傳空清單（只能自己打字）。"""
+    from docx import Document
+
+    try:
+        doc = Document(template_path)
+        row = pd.Series({
+            "抽查表工項": label,
+            "抽查表編號": record_work_item_code_from_label(label),
+            "抽查表名稱": record_work_item_name_from_label(label),
+        })
+        table = find_selected_record_table_in_doc(doc, row)
+        if table is None:
+            return []
+        return form_items_from_table(table, record_work_item_code_from_label(label))
+    except Exception:
+        return []
+
+
+def form_items_for_label(label: str) -> list[str]:
+    path = record_template_path_from_label(label) if label else ""
+    if not path or not Path(path).exists():
+        return []
+    return record_form_items(path, label, Path(path).stat().st_mtime)
+
+
+# ---- 記憶（存在使用者自己的瀏覽器，下次打開還在） ----
+
+def _empty_memory() -> dict[str, Any]:
+    return {"locations": {}, "details": [], "values": []}
+
+
+def get_memory() -> dict[str, Any]:
+    memory = st.session_state.get("input_memory")
+    if not isinstance(memory, dict):
+        memory = _empty_memory()
+        st.session_state["input_memory"] = memory
+    return memory
+
+
+def _push_front(values: list[str], value: str) -> list[str]:
+    out = [value] + [v for v in values if v != value]
+    return out[:MEMORY_LIMIT]
+
+
+def remember_value(kind: str, value: str) -> None:
+    """kind：location（依工程名稱分開記）、detail、value。"""
+    value = str(value or "").strip()
+    if not value:
+        return
+    memory = get_memory()
+    if kind == "location":
+        project = str(st.session_state.get("project_name", "") or "").strip() or "未命名工程"
+        locations = memory.setdefault("locations", {})
+        locations[project] = _push_front(list(locations.get(project, [])), value)
+    elif kind == "detail":
+        if value not in ITEM_DETAIL_PRESETS:
+            memory["details"] = _push_front(list(memory.get("details", [])), value)
+    elif kind == "value":
+        if value not in DESIGN_VALUE_PRESETS:
+            memory["values"] = _push_front(list(memory.get("values", [])), value)
+    st.session_state["input_memory"] = memory
+
+
+def remembered_locations() -> list[str]:
+    project = str(st.session_state.get("project_name", "") or "").strip() or "未命名工程"
+    return list(get_memory().get("locations", {}).get(project, []))
+
+
+def merged_options(presets: list[str], remembered: list[str]) -> list[str]:
+    return list(dict.fromkeys([*remembered, *presets]))
+
+
+_MEMORY_STORE_JS = """
+const loaded = new WeakSet()
+
+export default function (component) {
+  const { data, parentElement, setStateValue } = component
+  const storageKey = (data && data.storage_key) || "inspection_check_memory"
+  if (data && typeof data.save === "string") {
+    try { window.localStorage.setItem(storageKey, data.save) } catch (e) {}
+  }
+  if (!loaded.has(parentElement)) {
+    loaded.add(parentElement)
+    let raw = "{}"
+    try { raw = window.localStorage.getItem(storageKey) || "{}" } catch (e) {}
+    setStateValue("stored", raw)
+  }
+}
+"""
+
+try:
+    _memory_store_component = st.components.v2.component(
+        "inspection_memory_store",
+        html="<span></span>",
+        js=_MEMORY_STORE_JS,
+    )
+except Exception:
+    # 舊版 Streamlit 沒有 components.v2：記憶只保留在這次操作。
+    _memory_store_component = None
+
+
+def _on_memory_loaded() -> None:
+    state = st.session_state.get("memory_store")
+    raw = getattr(state, "stored", None) if state is not None else None
+    if raw is None and isinstance(state, dict):
+        raw = state.get("stored")
+    try:
+        stored = json.loads(raw or "{}")
+    except Exception:
+        stored = {}
+    memory = get_memory()
+    if isinstance(stored, dict):
+        for project, values in (stored.get("locations") or {}).items():
+            current = list(memory["locations"].get(project, []))
+            memory["locations"][project] = list(dict.fromkeys([*current, *values]))[:MEMORY_LIMIT]
+        for kind in ("details", "values"):
+            memory[kind] = list(dict.fromkeys([*memory.get(kind, []), *(stored.get(kind) or [])]))[:MEMORY_LIMIT]
+    st.session_state["input_memory"] = memory
+    st.session_state["input_memory_loaded"] = True
+
+
+def sync_input_memory() -> None:
+    """載入瀏覽器裡的記憶；載入完成後，每次重跑都把目前記憶寫回瀏覽器。"""
+    if _memory_store_component is None:
+        return
+    save = None
+    if st.session_state.get("input_memory_loaded"):
+        save = json.dumps(get_memory(), ensure_ascii=False)
+    try:
+        _memory_store_component(
+            key="memory_store",
+            data={"save": save, "storage_key": MEMORY_STORAGE_KEY},
+            on_stored_change=_on_memory_loaded,
+            height=0,
+        )
+    except Exception:
+        pass
+
+
+# ---- 照片卡片上的組合工具 ----
+
+def _compose_item(keys: dict[str, str]) -> None:
+    loc = str(st.session_state.get(keys["loc"]) or "").strip()
+    item = str(st.session_state.get(keys["form_item"]) or "").strip()
+    detail = str(st.session_state.get(keys["detail"]) or "").strip()
+    remember_value("location", loc)
+    remember_value("detail", detail)
+    st.session_state[keys["item"]] = f"{loc}{item}{detail}"
+
+
+def _compose_design_from_dimension(keys: dict[str, str]) -> None:
+    name = str(st.session_state.get(keys["dim_name"]) or "").strip()
+    number = str(st.session_state.get(keys["dim_number"]) or "").strip()
+    unit = str(st.session_state.get(keys["dim_unit"]) or "").strip()
+    if name and number and unit:
+        _set_design(keys, f"{name}={number}{unit}")
+
+
+def _compose_design_from_preset(keys: dict[str, str]) -> None:
+    value = str(st.session_state.get(keys["design_pick"]) or "").strip()
+    if value:
+        _set_design(keys, value)
+
+
+def _set_design(keys: dict[str, str], value: str) -> None:
+    st.session_state[keys["design"]] = value
+    remember_value("value", value)
+    if st.session_state.get(keys["same"]):
+        st.session_state[keys["actual"]] = value
+
+
+def _on_design_typed(keys: dict[str, str]) -> None:
+    value = str(st.session_state.get(keys["design"]) or "").strip()
+    remember_value("value", value)
+    if st.session_state.get(keys["same"]):
+        st.session_state[keys["actual"]] = st.session_state.get(keys["design"], "")
+
+
+def _on_same_toggled(keys: dict[str, str]) -> None:
+    if st.session_state.get(keys["same"]):
+        st.session_state[keys["actual"]] = st.session_state.get(keys["design"], "")
+
+
+def _copy_previous_card(target: dict[str, str], source: dict[str, str]) -> None:
+    """把上一張照片的工項、日期、檢查項目、設計值、實測值帶到這一張。"""
+    for name in ("template", "date", "item", "design", "actual", "same"):
+        if source.get(name) in st.session_state:
+            st.session_state[target[name]] = st.session_state[source[name]]
+
+
+def card_widget_keys(key_base: str) -> dict[str, str]:
+    return {
+        "template": f"{key_base}_record_template",
+        "date": f"{key_base}_date_picker_direct",
+        "item": f"{key_base}_item",
+        "design": f"{key_base}_design",
+        "actual": f"{key_base}_actual",
+        "same": f"{key_base}_same_as_design",
+        "loc": f"{key_base}_pick_loc",
+        "form_item": f"{key_base}_pick_form_item",
+        "detail": f"{key_base}_pick_detail",
+        "design_pick": f"{key_base}_pick_design",
+        "dim_name": f"{key_base}_dim_name",
+        "dim_number": f"{key_base}_dim_number",
+        "dim_unit": f"{key_base}_dim_unit",
+    }
+
+
+def init_widget_state(key: str, value: Any) -> None:
+    """第一次畫這個欄位時才用照片資料當初始值；之後以畫面上的值為準。"""
+    if key not in st.session_state:
+        st.session_state[key] = value
+
+
 def render_photo_slot(edited: pd.DataFrame, row_idx: int, slot_key: str) -> pd.DataFrame:
     row = edited.loc[row_idx]
     img_path = Path(str(row.get("照片路徑", "")))
@@ -3175,17 +3497,33 @@ def render_photo_slot(edited: pd.DataFrame, row_idx: int, slot_key: str) -> pd.D
             if st.button("刪除", key=f"{key_base}_delete_photo", width="stretch"):
                 delete_one_photo(row_idx)
 
+        keys = card_widget_keys(key_base)
+        card_keys = st.session_state.setdefault("_card_keys_this_run", {})
+        card_keys[row_idx] = keys
+        previous_keys = card_keys.get(row_idx - 1)
+        if previous_keys:
+            st.button(
+                "複製上一張",
+                key=f"{key_base}_copy_previous",
+                help="帶入上一張照片的抽查表工項、日期、檢查項目、設計值、實測值。",
+                on_click=_copy_previous_card,
+                args=(keys, previous_keys),
+                width="stretch",
+            )
+
         template_options = record_template_options()
         default_template_option = template_options[0] if template_options else "請先匯入抽查紀錄表 Word"
         current_template = str(row.get("抽查表工項", "") or default_template_option)
         if current_template not in template_options:
             current_template = default_template_option
+        init_widget_state(keys["template"], current_template)
+        if st.session_state[keys["template"]] not in template_options:
+            st.session_state[keys["template"]] = default_template_option
 
         selected_template = st.selectbox(
             "抽查表工項",
             options=template_options,
-            index=template_options.index(current_template),
-            key=f"{key_base}_record_template",
+            key=keys["template"],
         )
 
         selected_template_path = record_template_path_from_label(selected_template)
@@ -3196,48 +3534,105 @@ def render_photo_slot(edited: pd.DataFrame, row_idx: int, slot_key: str) -> pd.D
                 st.warning("尚未找到此工項的 Word 樣本，請先在左側匯入本案抽查紀錄表 Word。")
 
         current_date = str(row.get("日期", "") or "")
-        default_pick = roc_text_to_date(current_date) if current_date else None
+        init_widget_state(keys["date"], roc_text_to_date(current_date) if current_date else None)
+        picked_state = st.session_state.get(keys["date"])
 
-        # 移除額外確認按鈕。
-        # 直接使用 Streamlit 原生日期欄位：點日期欄位會開月曆，選完日期就立即套用。
-        # 日期欄位不再預設今天，避免使用者忘記手動選白板日期時
-        # 誤用今天日期；欄位留空會強制使用者自己選擇。
+        # 日期欄位不預設今天，避免忘記選白板日期時誤用今天；留空會強制使用者自己選擇。
         # 左側檔案名稱選了月份時，月曆直接開在那個月份，只能選那個月的日期。
         # 照片已經有其他月份的日期時不限制，避免舊資料被擋住。
         month_range = selected_output_month_range()
         range_kwargs: dict[str, Any] = {}
-        if month_range and (default_pick is None or month_range[0] <= default_pick <= month_range[1]):
+        if month_range and (picked_state is None or month_range[0] <= picked_state <= month_range[1]):
             range_kwargs = {"min_value": month_range[0], "max_value": month_range[1]}
 
-        picked_date = st.date_input(
-            "日期",
-            value=default_pick,
-            key=f"{key_base}_date_picker_direct",
-            **range_kwargs,
-        )
+        picked_date = st.date_input("日期", key=keys["date"], **range_kwargs)
         date_value = date_to_roc_text(picked_date) if picked_date else ""
 
-        # 畫面只保留使用者原本要填的欄位，不再新增額外控制項。
-        item_value = st.text_area(
-            "檢查項目",
-            value=str(row.get("檢查項目", "") or ""),
-            height=58,
-            key=f"{key_base}_item",
+        # 檢查項目：位置（依工程記住）＋抽查表裡的項目＋細項，組合後填入下方欄位；欄位仍可直接修改。
+        form_items = form_items_for_label(selected_template) if selected_template_path else []
+        st.selectbox(
+            "位置",
+            merged_options([], remembered_locations()),
+            index=None,
+            placeholder="位置，例如 0K+350 潛壩基礎（可直接打字新增）",
+            accept_new_options=True,
+            key=keys["loc"],
+            on_change=_compose_item,
+            args=(keys,),
         )
+        c_form_item, c_detail = st.columns(2, gap="small")
+        with c_form_item:
+            st.selectbox(
+                "項目",
+                form_items,
+                index=None,
+                placeholder="抽查表項目",
+                accept_new_options=True,
+                key=keys["form_item"],
+                on_change=_compose_item,
+                args=(keys,),
+            )
+        with c_detail:
+            st.selectbox(
+                "細項",
+                merged_options(ITEM_DETAIL_PRESETS, list(get_memory().get("details", []))),
+                index=None,
+                placeholder="高度、主筋間距…",
+                accept_new_options=True,
+                key=keys["detail"],
+                on_change=_compose_item,
+                args=(keys,),
+            )
+
+        init_widget_state(keys["item"], str(row.get("檢查項目", "") or ""))
+        item_value = st.text_area("檢查項目", height=58, key=keys["item"])
+
+        # 設計值：常用值選單，或 長/寬/高＋數字＋單位；下方欄位仍可直接修改。
+        st.selectbox(
+            "常用設計值",
+            merged_options(DESIGN_VALUE_PRESETS, list(get_memory().get("values", []))),
+            index=None,
+            placeholder="常用設計值，例如 D13@20cm",
+            accept_new_options=True,
+            key=keys["design_pick"],
+            on_change=_compose_design_from_preset,
+            args=(keys,),
+        )
+        c_dim_name, c_dim_number, c_dim_unit = st.columns([1, 1.2, 1], gap="small")
+        with c_dim_name:
+            st.selectbox(
+                "尺寸", DIMENSION_NAMES, index=None, placeholder="長/寬/高",
+                key=keys["dim_name"], on_change=_compose_design_from_dimension, args=(keys,),
+            )
+        with c_dim_number:
+            st.text_input(
+                "數字", placeholder="例如 30",
+                key=keys["dim_number"], on_change=_compose_design_from_dimension, args=(keys,),
+            )
+        with c_dim_unit:
+            st.selectbox(
+                "單位", DIMENSION_UNITS, index=None, placeholder="cm/m",
+                key=keys["dim_unit"], on_change=_compose_design_from_dimension, args=(keys,),
+            )
+
+        design_row = str(row.get("設計值", "") or "")
+        actual_row = str(row.get("實測值", "") or "")
+        init_widget_state(keys["design"], design_row)
+        init_widget_state(keys["actual"], actual_row)
+        init_widget_state(keys["same"], design_row == actual_row)
 
         c_design, c_actual = st.columns(2, gap="small")
         with c_design:
             design_value = st.text_input(
-                "設計值",
-                value=str(row.get("設計值", "") or ""),
-                key=f"{key_base}_design",
+                "設計值", key=keys["design"], on_change=_on_design_typed, args=(keys,),
             )
         with c_actual:
-            actual_value = st.text_input(
-                "實測值",
-                value=str(row.get("實測值", "") or ""),
-                key=f"{key_base}_actual",
+            same_as_design = st.checkbox(
+                "實測值同設計值", key=keys["same"], on_change=_on_same_toggled, args=(keys,),
             )
+            if same_as_design and st.session_state.get(keys["actual"]) != design_value:
+                st.session_state[keys["actual"]] = design_value
+            actual_value = st.text_input("實測值", key=keys["actual"], disabled=same_as_design)
 
         if selected_template in ["請選擇抽查表工項", "請先匯入抽查紀錄表 Word"]:
             edited.loc[row_idx, "抽查表工項"] = ""
@@ -3261,6 +3656,8 @@ def render_photo_card_editor(df: pd.DataFrame, project: str = '', location: str 
     edited = df.copy().reset_index(drop=True)
 
     st.markdown(PHOTO_GRID_CSS, unsafe_allow_html=True)
+    st.session_state["_card_keys_this_run"] = {}
+    sync_input_memory()
 
     column_defaults = {
         "抽查表工項": "",
@@ -3504,6 +3901,8 @@ def main() -> None:
         st.session_state["project_name"] = ""
     if "project_contractor" not in st.session_state:
         st.session_state["project_contractor"] = ""
+
+    apply_pending_project_name()
 
     with st.sidebar:
         st.header("工程資料")
