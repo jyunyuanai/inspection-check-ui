@@ -147,6 +147,7 @@ def reset_current_case_state() -> None:
     st.session_state.pop("last_generated_words", None)
     st.session_state.pop("existing_photo_word_bytes", None)
     st.session_state.pop("existing_photo_word_name", None)
+    st.session_state.pop("existing_photo_word_message", None)
     st.session_state.pop("existing_record_word_bytes", None)
     st.session_state.pop("existing_record_word_name", None)
 
@@ -299,6 +300,13 @@ def apply_pending_project_name() -> None:
     if not current or current == st.session_state.get("auto_project_name"):
         st.session_state["project_name"] = pending
         st.session_state["auto_project_name"] = pending
+
+
+def apply_pending_project_location() -> None:
+    """匯入既有照片 Word 時帶入施工地點：只在欄位空白、而且是選單裡的鄉鎮時才填。"""
+    pending = st.session_state.pop("pending_project_location", "")
+    if pending and pending in HUALIEN_TOWNSHIPS and not st.session_state.get("project_location"):
+        st.session_state["project_location"] = pending
 
 
 def parse_date_from_text(text: str) -> str:
@@ -2424,6 +2432,193 @@ def prepare_image(path: Path, rotate_angle: int = 0) -> BytesIO:
     bio.seek(0)
     return bio
 
+PHOTO_META_PREFIX = "inspection-check:"
+
+
+def set_picture_meta(shape: Any, row: pd.Series) -> None:
+    """把這張照片選的抽查表工項記在圖片的替代文字裡，日後把 Word 匯回畫面時可以還原。"""
+    try:
+        label = str(row.get("抽查表工項", "") or "").strip()
+        if label:
+            shape._inline.docPr.set("descr", PHOTO_META_PREFIX + json.dumps({"抽查表工項": label}, ensure_ascii=False))
+    except Exception:
+        pass
+
+
+_PHOTO_FIELD_RES = {
+    "日期": re.compile(r"^\s*日\s*期\s*[：:]\s*(.*)$", re.S),
+    "檢查項目": re.compile(r"^\s*檢\s*查\s*項\s*目\s*[：:]\s*(.*)$", re.S),
+    "設計值": re.compile(r"^\s*設\s*計\s*值\s*[：:]\s*(.*)$", re.S),
+    "實測值": re.compile(r"^\s*實\s*測\s*值\s*[：:]\s*(.*)$", re.S),
+}
+
+
+def _row_cell_texts(tr) -> list[str]:
+    texts = []
+    for tc in tr.findall(qn("w:tc")):
+        paras = ["".join(t.text or "" for t in para.iter(qn("w:t"))) for para in tc.iter(qn("w:p"))]
+        texts.append("".join(paras).strip())
+    return texts
+
+
+def parse_photo_word(data: bytes) -> dict[str, Any]:
+    """
+    讀出既有工程抽查照片 Word 裡每張照片的日期、檢查項目、設計值、實測值與照片本身，
+    以及抬頭的工程名稱、施工地點。只讀表格裡的照片區塊；空白區塊略過。
+    total_images 是整份文件的圖片數，用來確認每張圖都有讀到。
+    """
+    from docx import Document
+
+    doc = Document(BytesIO(data))
+    project = location = ""
+    for para in doc.paragraphs:
+        text = para.text.strip()
+        m = re.match(r"^工程名稱\s*[：:]\s*(.+)$", text)
+        if m and not project:
+            project = m.group(1).strip()
+        m = re.match(r"^(施工地點|分項工程)\s*[：:]\s*(.+)$", text)
+        if m and not location:
+            location = m.group(2).strip()
+
+    body = doc.element.body
+    total_images = sum(1 for _ in body.iter(qn("a:blip")))
+    photos: list[dict[str, Any]] = []
+    for table in doc.tables:
+        block: dict[str, Any] = {}
+        for tr in table._tbl.tr_lst:
+            for text in _row_cell_texts(tr):
+                for field, pattern in _PHOTO_FIELD_RES.items():
+                    m = pattern.match(text)
+                    if m:
+                        if field == "日期" and block:
+                            block = {}
+                        block[field] = " ".join(m.group(1).split())
+            blips = list(tr.iter(qn("a:blip")))
+            if len(blips) != 1:
+                continue
+            part = doc.part.related_parts.get(blips[0].get(qn("r:embed")))
+            if part is None:
+                continue
+            label = ""
+            for doc_pr in tr.iter(qn("wp:docPr")):
+                descr = str(doc_pr.get("descr") or "")
+                if descr.startswith(PHOTO_META_PREFIX):
+                    try:
+                        label = str(json.loads(descr[len(PHOTO_META_PREFIX):]).get("抽查表工項", "") or "")
+                    except Exception:
+                        label = ""
+            photos.append({
+                **{k: block.get(k, "") for k in _PHOTO_FIELD_RES},
+                "抽查表工項": label,
+                "image": part.blob,
+                "ext": Path(str(part.partname)).suffix.lower() or ".jpg",
+            })
+            block = {}
+    return {"project": project, "location": location, "photos": photos, "total_images": total_images}
+
+
+def import_photo_word_into_df(data: bytes, file_name: str) -> int:
+    """
+    把既有工程抽查照片 Word 的照片放回畫面上的照片卡片。
+    每張圖片都讀得到才匯入；回傳匯入張數，0 代表無法完整讀取（呼叫端改用接續方式）。
+    """
+    parsed = parse_photo_word(data)
+    photos = parsed["photos"]
+    if not photos or len(photos) != parsed["total_images"]:
+        return 0
+
+    upload_cache_dir().mkdir(parents=True, exist_ok=True)
+    options = record_template_options()
+    stem = Path(str(file_name or "既有照片")).stem
+    rows = []
+    for n, ph in enumerate(photos, start=1):
+        validate_image_bytes(ph["image"])
+        safe_name = build_secure_saved_filename(f"{stem}_{n}", ph["ext"], ph["image"], "word")
+        out = safe_output_child_path(upload_cache_dir(), safe_name)
+        out.write_bytes(ph["image"])
+        label = ph["抽查表工項"] if ph["抽查表工項"] in options else ""
+        rows.append({
+            "照片檔名": out.name,
+            "照片路徑": str(out),
+            "工程名稱": parsed["project"],
+            "施工地點": parsed["location"],
+            "施工廠商": st.session_state.get("project_contractor", ""),
+            "日期": ph["日期"],
+            "抽查表工項": label,
+            "抽查表工項路徑": record_template_path_from_label(label) if label else "",
+            "抽查表編號": record_work_item_code_from_label(label) if label else "",
+            "抽查表名稱": record_work_item_name_from_label(label) if label else "",
+            "匯入抽查表工項": ph["抽查表工項"],
+            "旋轉角度": 0,
+            "檢查項目": ph["檢查項目"],
+            "設計值": ph["設計值"],
+            "實測值": ph["實測值"],
+            "圖片雜湊": file_hash(out),
+        })
+
+    new_df = pd.DataFrame(rows)
+    old_df = st.session_state.get("df")
+    if isinstance(old_df, pd.DataFrame) and not old_df.empty:
+        st.session_state["df"] = pd.concat([old_df, new_df], ignore_index=True)
+    else:
+        st.session_state["df"] = new_df
+
+    if parsed["project"]:
+        st.session_state["pending_project_name"] = parsed["project"]
+    if parsed["location"]:
+        st.session_state["pending_project_location"] = parsed["location"]
+    return len(rows)
+
+
+def render_existing_photo_word_importer() -> None:
+    title = "既有工程抽查照片 Word"
+    st.subheader(title)
+    st.caption("匯入後舊照片會顯示在畫面上，可以直接修改；產出時連同新照片重新排成一份。")
+    nonce = st.session_state.setdefault("existing_photo_word_nonce", 0)
+    uploaded = st.file_uploader(
+        "匯入舊照片 Word（.docx，可選）",
+        type=["docx"],
+        accept_multiple_files=False,
+        key=f"existing_photo_word_upload_{nonce}",
+    )
+
+    if uploaded is not None:
+        try:
+            data = validate_existing_docx_upload(uploaded, title)
+            name = Path(str(uploaded.name)).name
+            count = import_photo_word_into_df(data, name)
+            if count:
+                st.session_state.pop("existing_photo_word_bytes", None)
+                st.session_state.pop("existing_photo_word_name", None)
+                st.session_state.pop("last_generated_words", None)
+                st.session_state["existing_photo_word_message"] = f"已把 {name} 的 {count} 張照片放到畫面上，可以直接修改。"
+            else:
+                st.session_state["existing_photo_word_bytes"] = data
+                st.session_state["existing_photo_word_name"] = name
+                st.session_state["existing_photo_word_message"] = (
+                    f"{name} 有照片讀不到，改用接續方式：產出時新照片會接在這份 Word 後面。"
+                )
+        except Exception as e:
+            st.session_state["existing_photo_word_message"] = f"{title} 載入失敗：{e}"
+        st.session_state["existing_photo_word_nonce"] = nonce + 1
+        st.rerun()
+
+    message = st.session_state.get("existing_photo_word_message", "")
+    if message:
+        if "失敗" in message or "讀不到" in message:
+            st.warning(message)
+        else:
+            st.success(message)
+
+    if st.session_state.get("existing_photo_word_bytes"):
+        st.info(f"目前接續：{st.session_state.get('existing_photo_word_name', '已匯入 Word')}")
+        if st.button(f"移除{title}", key="clear_existing_photo_word_bytes", width="stretch"):
+            st.session_state.pop("existing_photo_word_bytes", None)
+            st.session_state.pop("existing_photo_word_name", None)
+            st.session_state.pop("existing_photo_word_message", None)
+            st.rerun()
+
+
 def photo_block_layout(block_index: int) -> tuple[int, int, int, int, int, int]:
     """
     工程抽查照片樣板表格中，上 / 下兩個照片區塊的位置：
@@ -2478,7 +2673,8 @@ def fill_photo_block(table, block_index: int, row: pd.Series) -> int | None:
         pass
 
     img_stream = prepare_image(Path(str(row.get("照片路徑", ""))), int(row.get("旋轉角度", 0) or 0))
-    p.add_run().add_picture(img_stream, width=Inches(6.15))
+    shape = p.add_run().add_picture(img_stream, width=Inches(6.15))
+    set_picture_meta(shape, row)
 
     return row_value if not design_text and not actual_text else None
 
@@ -2747,7 +2943,8 @@ def create_photo_word(df: pd.DataFrame, output_file_name: str = '', base_photo_w
                         value_parts.append(f"實測值：{actual_text}")
                     if value_parts:
                         doc.add_paragraph("　".join(value_parts))
-                    doc.add_picture(prepare_image(Path(str(photo_row.get("照片路徑", ""))), int(photo_row.get("旋轉角度", 0) or 0)))
+                    shape = doc.add_picture(prepare_image(Path(str(photo_row.get("照片路徑", ""))), int(photo_row.get("旋轉角度", 0) or 0)))
+                    set_picture_meta(shape, photo_row)
 
             page_count += 1
 
@@ -3519,6 +3716,12 @@ def render_photo_slot(edited: pd.DataFrame, row_idx: int, slot_key: str) -> pd.D
         init_widget_state(keys["template"], current_template)
         if st.session_state[keys["template"]] not in template_options:
             st.session_state[keys["template"]] = default_template_option
+        imported_template = str(row.get("匯入抽查表工項", "") or "")
+        if (
+            imported_template in template_options
+            and st.session_state[keys["template"]] in ["請選擇抽查表工項", "請先匯入抽查紀錄表 Word"]
+        ):
+            st.session_state[keys["template"]] = imported_template
 
         selected_template = st.selectbox(
             "抽查表工項",
@@ -3903,6 +4106,7 @@ def main() -> None:
         st.session_state["project_contractor"] = ""
 
     apply_pending_project_name()
+    apply_pending_project_location()
 
     with st.sidebar:
         st.header("工程資料")
@@ -3997,13 +4201,7 @@ def main() -> None:
         st.divider()
         st.header("接續既有 Word")
         st.caption("同一個案子隔幾天繼續貼照片時使用；換新案件時不要匯入舊 Word。")
-        render_existing_word_uploader(
-            "既有工程抽查照片 Word",
-            "匯入舊照片 Word（.docx，可選）",
-            "existing_photo_word_bytes",
-            "existing_photo_word_name",
-            "existing_photo_word_upload",
-        )
+        render_existing_photo_word_importer()
         render_existing_word_uploader(
             "既有抽查紀錄表 Word",
             "匯入舊抽查表 Word（.docx，可選）",
