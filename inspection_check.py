@@ -3372,12 +3372,12 @@ def render_empty_grid_ui(project: str = '', location: str = '') -> None:
     )
 
 
-# ===== 減少打字：選單、記憶、複製上一張 =====
+# ===== 減少打字：選單、記憶 =====
 
-# 細項與設計值的常用選項（選單沒有的都可以直接打字新增）
+# 項目與設計值的常用選項（選單沒有的都可以直接打字新增）
 ITEM_DETAIL_PRESETS = [
-    "高度", "寬度", "長度", "厚度", "深度",
-    "主筋間距", "副筋間距", "保護層", "搭接長度", "墊塊間距",
+    "鋼筋主筋間距", "鋼筋副筋間距", "鋼筋搭接長度", "鋼筋保護層", "墊塊間距",
+    "模板組立高度", "模板組立寬度", "模板組立長度",
 ]
 DESIGN_VALUE_PRESETS = [
     "D13@20cm", "D13@25cm", "D13@30cm",
@@ -3591,13 +3591,17 @@ def sync_input_memory() -> None:
 
 # ---- 照片卡片上的組合工具 ----
 
-def _compose_item(keys: dict[str, str]) -> None:
-    loc = str(st.session_state.get(keys["loc"]) or "").strip()
+def _compose_item(keys: dict[str, str], form_items: list[str]) -> None:
+    """選的項目接在檢查項目後面（中間空一格）；改選別的項目時，換掉上次接上去的那段。"""
     item = str(st.session_state.get(keys["form_item"]) or "").strip()
-    detail = str(st.session_state.get(keys["detail"]) or "").strip()
-    remember_value("location", loc)
-    remember_value("detail", detail)
-    st.session_state[keys["item"]] = f"{loc}{item}{detail}"
+    if item not in form_items:
+        remember_value("detail", item)
+    base = str(st.session_state.get(keys["item"]) or "").rstrip()
+    last = str(st.session_state.get(keys["last_item"]) or "")
+    if last and base.endswith(last):
+        base = base[: -len(last)].rstrip()
+    st.session_state[keys["item"]] = " ".join(part for part in (base, item) if part)
+    st.session_state[keys["last_item"]] = item
 
 
 def _compose_design_from_dimension(keys: dict[str, str]) -> None:
@@ -3633,13 +3637,6 @@ def _on_same_toggled(keys: dict[str, str]) -> None:
         st.session_state[keys["actual"]] = st.session_state.get(keys["design"], "")
 
 
-def _copy_previous_card(target: dict[str, str], source: dict[str, str]) -> None:
-    """把上一張照片的工項、日期、檢查項目、設計值、實測值帶到這一張。"""
-    for name in ("template", "date", "item", "design", "actual", "same"):
-        if source.get(name) in st.session_state:
-            st.session_state[target[name]] = st.session_state[source[name]]
-
-
 def card_widget_keys(key_base: str) -> dict[str, str]:
     return {
         "template": f"{key_base}_record_template",
@@ -3648,9 +3645,8 @@ def card_widget_keys(key_base: str) -> dict[str, str]:
         "design": f"{key_base}_design",
         "actual": f"{key_base}_actual",
         "same": f"{key_base}_same_as_design",
-        "loc": f"{key_base}_pick_loc",
+        "last_item": f"{key_base}_last_picked_item",
         "form_item": f"{key_base}_pick_form_item",
-        "detail": f"{key_base}_pick_detail",
         "design_pick": f"{key_base}_pick_design",
         "dim_name": f"{key_base}_dim_name",
         "dim_number": f"{key_base}_dim_number",
@@ -3695,18 +3691,6 @@ def render_photo_slot(edited: pd.DataFrame, row_idx: int, slot_key: str) -> pd.D
                 delete_one_photo(row_idx)
 
         keys = card_widget_keys(key_base)
-        card_keys = st.session_state.setdefault("_card_keys_this_run", {})
-        card_keys[row_idx] = keys
-        previous_keys = card_keys.get(row_idx - 1)
-        if previous_keys:
-            st.button(
-                "複製上一張",
-                key=f"{key_base}_copy_previous",
-                help="帶入上一張照片的抽查表工項、日期、檢查項目、設計值、實測值。",
-                on_click=_copy_previous_card,
-                args=(keys, previous_keys),
-                width="stretch",
-            )
 
         template_options = record_template_options()
         default_template_option = template_options[0] if template_options else "請先匯入抽查紀錄表 Word"
@@ -3751,72 +3735,48 @@ def render_photo_slot(edited: pd.DataFrame, row_idx: int, slot_key: str) -> pd.D
         picked_date = st.date_input("日期", key=keys["date"], **range_kwargs)
         date_value = date_to_roc_text(picked_date) if picked_date else ""
 
-        # 檢查項目：位置（依工程記住）＋抽查表裡的項目＋細項，組合後填入下方欄位；欄位仍可直接修改。
-        form_items = form_items_for_label(selected_template) if selected_template_path else []
-        st.selectbox(
-            "位置",
-            merged_options([], remembered_locations()),
-            index=None,
-            placeholder="位置，例如 0K+350 潛壩基礎（可直接打字新增）",
-            accept_new_options=True,
-            key=keys["loc"],
-            on_change=_compose_item,
-            args=(keys,),
-        )
-        c_form_item, c_detail = st.columns(2, gap="small")
-        with c_form_item:
-            st.selectbox(
-                "項目",
-                form_items,
-                index=None,
-                placeholder="抽查表項目",
-                accept_new_options=True,
-                key=keys["form_item"],
-                on_change=_compose_item,
-                args=(keys,),
-            )
-        with c_detail:
-            st.selectbox(
-                "細項",
-                merged_options(ITEM_DETAIL_PRESETS, list(get_memory().get("details", []))),
-                index=None,
-                placeholder="高度、主筋間距…",
-                accept_new_options=True,
-                key=keys["detail"],
-                on_change=_compose_item,
-                args=(keys,),
-            )
-
         init_widget_state(keys["item"], str(row.get("檢查項目", "") or ""))
         item_value = st.text_area("檢查項目", height=58, key=keys["item"])
 
-        # 設計值：常用值選單，或 長/寬/高＋數字＋單位；下方欄位仍可直接修改。
-        st.selectbox(
-            "常用設計值",
-            merged_options(DESIGN_VALUE_PRESETS, list(get_memory().get("values", []))),
-            index=None,
-            placeholder="常用設計值，例如 D13@20cm",
-            accept_new_options=True,
-            key=keys["design_pick"],
-            on_change=_compose_design_from_preset,
-            args=(keys,),
-        )
-        c_dim_name, c_dim_number, c_dim_unit = st.columns([1, 1.2, 1], gap="small")
-        with c_dim_name:
+        # 快速填入（平常收起來）：項目接在檢查項目後面；常用設計值或 長/寬/高＋數字＋單位 填入設計值。
+        form_items = form_items_for_label(selected_template) if selected_template_path else []
+        with st.expander("快速填入"):
             st.selectbox(
-                "尺寸", DIMENSION_NAMES, index=None, placeholder="長/寬/高",
-                key=keys["dim_name"], on_change=_compose_design_from_dimension, args=(keys,),
+                "項目（接在檢查項目後面）",
+                merged_options([*ITEM_DETAIL_PRESETS, *form_items], list(get_memory().get("details", []))),
+                index=None,
+                placeholder="例如 鋼筋主筋間距",
+                accept_new_options=True,
+                key=keys["form_item"],
+                on_change=_compose_item,
+                args=(keys, form_items),
             )
-        with c_dim_number:
-            st.text_input(
-                "數字", placeholder="例如 30",
-                key=keys["dim_number"], on_change=_compose_design_from_dimension, args=(keys,),
-            )
-        with c_dim_unit:
             st.selectbox(
-                "單位", DIMENSION_UNITS, index=None, placeholder="cm/m",
-                key=keys["dim_unit"], on_change=_compose_design_from_dimension, args=(keys,),
+                "常用設計值",
+                merged_options(DESIGN_VALUE_PRESETS, list(get_memory().get("values", []))),
+                index=None,
+                placeholder="例如 D13@20cm",
+                accept_new_options=True,
+                key=keys["design_pick"],
+                on_change=_compose_design_from_preset,
+                args=(keys,),
             )
+            c_dim_name, c_dim_number, c_dim_unit = st.columns([1, 1.2, 1], gap="small")
+            with c_dim_name:
+                st.selectbox(
+                    "尺寸", DIMENSION_NAMES, index=None, placeholder="長/寬/高",
+                    key=keys["dim_name"], on_change=_compose_design_from_dimension, args=(keys,),
+                )
+            with c_dim_number:
+                st.text_input(
+                    "數字", placeholder="例如 30",
+                    key=keys["dim_number"], on_change=_compose_design_from_dimension, args=(keys,),
+                )
+            with c_dim_unit:
+                st.selectbox(
+                    "單位", DIMENSION_UNITS, index=None, placeholder="cm/m",
+                    key=keys["dim_unit"], on_change=_compose_design_from_dimension, args=(keys,),
+                )
 
         design_row = str(row.get("設計值", "") or "")
         actual_row = str(row.get("實測值", "") or "")
@@ -3859,7 +3819,6 @@ def render_photo_card_editor(df: pd.DataFrame, project: str = '', location: str 
     edited = df.copy().reset_index(drop=True)
 
     st.markdown(PHOTO_GRID_CSS, unsafe_allow_html=True)
-    st.session_state["_card_keys_this_run"] = {}
     sync_input_memory()
 
     column_defaults = {
