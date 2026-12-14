@@ -3258,6 +3258,23 @@ def append_uploaded_photo_to_df(uploaded_file: Any, project: str, location: str,
     st.rerun()
 
 
+def replace_photo_in_row(edited: pd.DataFrame, row_idx: int, uploaded_file: Any) -> None:
+    """
+    把這張照片換成新上傳的照片；工項、日期、檢查項目、設計值、實測值都不動。
+    edited 要先寫好畫面上目前的欄位值再呼叫。
+    """
+    paths = save_uploaded_files([uploaded_file])
+    if not paths:
+        return
+    path = paths[0]
+    edited.loc[row_idx, "照片檔名"] = path.name
+    edited.loc[row_idx, "照片路徑"] = str(path)
+    edited.loc[row_idx, "旋轉角度"] = default_landscape_rotation(path)
+    edited.loc[row_idx, "圖片雜湊"] = file_hash(path)
+    st.session_state["df"] = edited
+    prune_upload_cache_to_current_df()
+
+
 def delete_one_photo(row_idx: int) -> None:
     """
     單一刪除照片。
@@ -3386,6 +3403,7 @@ DESIGN_VALUE_PRESETS = [
     "6mm*15cm*15cm", "9mm*15cm*15cm",
 ]
 MEMORY_LIMIT = 100
+DESIGN_VALUE_MEMORY_LIMIT = 30
 MEMORY_STORAGE_KEY = "inspection_check_memory_v1"
 
 _ITEM_PHASE_RE = re.compile(
@@ -3476,7 +3494,8 @@ def form_items_for_label(label: str) -> list[str]:
 # ---- 記憶（存在使用者自己的瀏覽器，下次打開還在） ----
 
 def _empty_memory() -> dict[str, Any]:
-    return {"locations": {}, "details": [], "values": []}
+    # 設計值記憶用 design_values（舊的 values 是打字途中也記下來的，內容很亂，不再使用）
+    return {"locations": {}, "details": [], "design_values": []}
 
 
 def get_memory() -> dict[str, Any]:
@@ -3506,8 +3525,9 @@ def remember_value(kind: str, value: str) -> None:
         if value not in ITEM_DETAIL_PRESETS:
             memory["details"] = _push_front(list(memory.get("details", [])), value)
     elif kind == "value":
-        if value not in DESIGN_VALUE_PRESETS:
-            memory["values"] = _push_front(list(memory.get("values", [])), value)
+        if value.lower() not in {v.lower() for v in DESIGN_VALUE_PRESETS}:
+            kept = [v for v in memory.get("design_values", []) if v.lower() != value.lower()]
+            memory["design_values"] = _push_front(kept, value)[:DESIGN_VALUE_MEMORY_LIMIT]
     st.session_state["input_memory"] = memory
 
 
@@ -3518,6 +3538,17 @@ def remembered_locations() -> list[str]:
 
 def merged_options(presets: list[str], remembered: list[str]) -> list[str]:
     return list(dict.fromkeys([*remembered, *presets]))
+
+
+def _natural_key(text: str) -> list[Any]:
+    return [(0, int(part)) if part.isdigit() else (1, part.lower()) for part in re.split(r"(\d+)", text)]
+
+
+def design_value_options() -> list[str]:
+    """常用設計值選單：固定的常用值在前（照固定順序），自己用過的值排在後面（依字母數字排序）。"""
+    preset_lower = {v.lower() for v in DESIGN_VALUE_PRESETS}
+    remembered = [v for v in get_memory().get("design_values", []) if v.lower() not in preset_lower]
+    return [*DESIGN_VALUE_PRESETS, *sorted(dict.fromkeys(remembered), key=_natural_key)]
 
 
 _MEMORY_STORE_JS = """
@@ -3563,7 +3594,7 @@ def _on_memory_loaded() -> None:
         for project, values in (stored.get("locations") or {}).items():
             current = list(memory["locations"].get(project, []))
             memory["locations"][project] = list(dict.fromkeys([*current, *values]))[:MEMORY_LIMIT]
-        for kind in ("details", "values"):
+        for kind in ("details", "design_values"):
             memory[kind] = list(dict.fromkeys([*memory.get(kind, []), *(stored.get(kind) or [])]))[:MEMORY_LIMIT]
     st.session_state["input_memory"] = memory
     st.session_state["input_memory_loaded"] = True
@@ -3616,8 +3647,7 @@ def _set_design(keys: dict[str, str], value: str) -> None:
 
 
 def _on_design_typed(keys: dict[str, str]) -> None:
-    value = str(st.session_state.get(keys["design"]) or "").strip()
-    remember_value("value", value)
+    # 打字時不記，避免打到一半的值（例如 52、@3）跑進選單；產出 Word 時才把用到的設計值記下來。
     if st.session_state.get(keys["same"]):
         st.session_state[keys["actual"]] = st.session_state.get(keys["design"], "")
 
@@ -3688,15 +3718,32 @@ def render_photo_slot(edited: pd.DataFrame, row_idx: int, slot_key: str) -> pd.D
         card_keys = st.session_state.setdefault("_card_keys_this_run", {})
         card_keys[row_idx] = keys
         previous_keys = card_keys.get(row_idx - 1)
+        replace_open_key = f"{key_base}_replace_open"
+        replace_col, copy_col = st.columns(2, gap="small")
+        with replace_col:
+            if st.button("換照片", key=f"{key_base}_replace_toggle", width="stretch",
+                         help="照片貼錯時換一張；這張填好的內容都會保留。"):
+                st.session_state[replace_open_key] = not st.session_state.get(replace_open_key, False)
         if previous_keys:
-            st.button(
-                "複製上一張",
-                key=f"{key_base}_copy_previous",
-                help="帶入上一張照片的抽查表工項、日期、檢查項目、設計值、實測值。",
-                on_click=_copy_previous_card,
-                args=(keys, previous_keys),
-                width="stretch",
+            with copy_col:
+                st.button(
+                    "複製上一張",
+                    key=f"{key_base}_copy_previous",
+                    help="帶入上一張照片的抽查表工項、日期、檢查項目、設計值、實測值。",
+                    on_click=_copy_previous_card,
+                    args=(keys, previous_keys),
+                    width="stretch",
+                )
+
+        replacement = None
+        if st.session_state.get(replace_open_key):
+            replacement = st.file_uploader(
+                "選新照片換掉這張（工項、日期、檢查項目、設計值、實測值都會保留）",
+                type=["jpg", "jpeg", "png", "bmp", "tif", "tiff", "webp"],
+                accept_multiple_files=False,
+                key=f"{key_base}_replace_upload",
             )
+
 
         template_options = record_template_options()
         default_template_option = template_options[0] if template_options else "請先匯入抽查紀錄表 Word"
@@ -3759,7 +3806,7 @@ def render_photo_slot(edited: pd.DataFrame, row_idx: int, slot_key: str) -> pd.D
             )
             st.selectbox(
                 "常用設計值",
-                merged_options(DESIGN_VALUE_PRESETS, list(get_memory().get("values", []))),
+                design_value_options(),
                 index=None,
                 placeholder="例如 D13@20cm",
                 accept_new_options=True,
@@ -3800,6 +3847,11 @@ def render_photo_slot(edited: pd.DataFrame, row_idx: int, slot_key: str) -> pd.D
         edited.loc[row_idx, "檢查項目"] = item_value
         edited.loc[row_idx, "設計值"] = design_value
         edited.loc[row_idx, "實測值"] = actual_value
+
+        if replacement is not None:
+            replace_photo_in_row(edited, row_idx, replacement)
+            st.session_state.pop(replace_open_key, None)
+            st.rerun()
 
     return edited
 
@@ -4276,6 +4328,8 @@ def main() -> None:
                         photo_excel = {"error": str(excel_error)}
 
                     set_last_generated_words(photo_word, record_words, missing_record_templates, photo_excel)
+                    for design in edited["設計值"].fillna("").astype(str):
+                        remember_value("value", design)
 
                 except Exception as e:
                     st.error(f"產出失敗：{e}")
