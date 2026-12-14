@@ -3385,8 +3385,6 @@ DESIGN_VALUE_PRESETS = [
     "保護層≥5cm", "搭接≧15cm",
     "6mm*15cm*15cm", "9mm*15cm*15cm",
 ]
-DIMENSION_NAMES = ["長", "寬", "高"]
-DIMENSION_UNITS = ["cm", "m"]
 MEMORY_LIMIT = 100
 MEMORY_STORAGE_KEY = "inspection_check_memory_v1"
 
@@ -3604,14 +3602,6 @@ def _compose_item(keys: dict[str, str], form_items: list[str]) -> None:
     st.session_state[keys["last_item"]] = item
 
 
-def _compose_design_from_dimension(keys: dict[str, str]) -> None:
-    name = str(st.session_state.get(keys["dim_name"]) or "").strip()
-    number = str(st.session_state.get(keys["dim_number"]) or "").strip()
-    unit = str(st.session_state.get(keys["dim_unit"]) or "").strip()
-    if name and number and unit:
-        _set_design(keys, f"{name}={number}{unit}")
-
-
 def _compose_design_from_preset(keys: dict[str, str]) -> None:
     value = str(st.session_state.get(keys["design_pick"]) or "").strip()
     if value:
@@ -3655,9 +3645,6 @@ def card_widget_keys(key_base: str) -> dict[str, str]:
         "last_item": f"{key_base}_last_picked_item",
         "form_item": f"{key_base}_pick_form_item",
         "design_pick": f"{key_base}_pick_design",
-        "dim_name": f"{key_base}_dim_name",
-        "dim_number": f"{key_base}_dim_number",
-        "dim_unit": f"{key_base}_dim_unit",
     }
 
 
@@ -3757,7 +3744,7 @@ def render_photo_slot(edited: pd.DataFrame, row_idx: int, slot_key: str) -> pd.D
         init_widget_state(keys["item"], str(row.get("檢查項目", "") or ""))
         item_value = st.text_area("檢查項目", height=58, key=keys["item"])
 
-        # 快速填入（平常收起來）：項目接在檢查項目後面；常用設計值或 長/寬/高＋數字＋單位 填入設計值。
+        # 快速填入（平常收起來）：項目接在檢查項目後面；常用設計值填入設計值。
         form_items = form_items_for_label(selected_template) if selected_template_path else []
         with st.expander("快速填入"):
             st.selectbox(
@@ -3780,22 +3767,6 @@ def render_photo_slot(edited: pd.DataFrame, row_idx: int, slot_key: str) -> pd.D
                 on_change=_compose_design_from_preset,
                 args=(keys,),
             )
-            c_dim_name, c_dim_number, c_dim_unit = st.columns([1, 1.2, 1], gap="small")
-            with c_dim_name:
-                st.selectbox(
-                    "尺寸", DIMENSION_NAMES, index=None, placeholder="長/寬/高",
-                    key=keys["dim_name"], on_change=_compose_design_from_dimension, args=(keys,),
-                )
-            with c_dim_number:
-                st.text_input(
-                    "數字", placeholder="例如 30",
-                    key=keys["dim_number"], on_change=_compose_design_from_dimension, args=(keys,),
-                )
-            with c_dim_unit:
-                st.selectbox(
-                    "單位", DIMENSION_UNITS, index=None, placeholder="cm/m",
-                    key=keys["dim_unit"], on_change=_compose_design_from_dimension, args=(keys,),
-                )
 
         design_row = str(row.get("設計值", "") or "")
         actual_row = str(row.get("實測值", "") or "")
