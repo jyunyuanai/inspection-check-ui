@@ -3637,6 +3637,13 @@ def _on_same_toggled(keys: dict[str, str]) -> None:
         st.session_state[keys["actual"]] = st.session_state.get(keys["design"], "")
 
 
+def _copy_previous_card(target: dict[str, str], source: dict[str, str]) -> None:
+    """把上一張照片的工項、日期、檢查項目、設計值、實測值帶到這一張。"""
+    for name in ("template", "date", "item", "design", "actual", "same", "last_item"):
+        if source.get(name) in st.session_state:
+            st.session_state[target[name]] = st.session_state[source[name]]
+
+
 def card_widget_keys(key_base: str) -> dict[str, str]:
     return {
         "template": f"{key_base}_record_template",
@@ -3691,6 +3698,18 @@ def render_photo_slot(edited: pd.DataFrame, row_idx: int, slot_key: str) -> pd.D
                 delete_one_photo(row_idx)
 
         keys = card_widget_keys(key_base)
+        card_keys = st.session_state.setdefault("_card_keys_this_run", {})
+        card_keys[row_idx] = keys
+        previous_keys = card_keys.get(row_idx - 1)
+        if previous_keys:
+            st.button(
+                "複製上一張",
+                key=f"{key_base}_copy_previous",
+                help="帶入上一張照片的抽查表工項、日期、檢查項目、設計值、實測值。",
+                on_click=_copy_previous_card,
+                args=(keys, previous_keys),
+                width="stretch",
+            )
 
         template_options = record_template_options()
         default_template_option = template_options[0] if template_options else "請先匯入抽查紀錄表 Word"
@@ -3819,6 +3838,7 @@ def render_photo_card_editor(df: pd.DataFrame, project: str = '', location: str 
     edited = df.copy().reset_index(drop=True)
 
     st.markdown(PHOTO_GRID_CSS, unsafe_allow_html=True)
+    st.session_state["_card_keys_this_run"] = {}
     sync_input_memory()
 
     column_defaults = {
