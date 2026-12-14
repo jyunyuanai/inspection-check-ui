@@ -3395,6 +3395,7 @@ def render_empty_grid_ui(project: str = '', location: str = '') -> None:
 ITEM_DETAIL_PRESETS = [
     "鋼筋主筋間距", "鋼筋副筋間距", "鋼筋搭接長度", "鋼筋保護層", "墊塊間距",
     "模板組立高度", "模板組立寬度", "模板組立長度",
+    "長度", "寬度", "高度",
 ]
 DESIGN_VALUE_PRESETS = [
     "D13@20cm", "D13@25cm", "D13@30cm",
