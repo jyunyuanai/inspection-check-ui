@@ -3492,6 +3492,129 @@ def form_items_for_label(label: str) -> list[str]:
     return record_form_items(path, label, Path(path).stat().st_mtime)
 
 
+# ---- 照抽查表：抽查項目 → 細項（讀抽查標準） ----
+
+# (細項名稱, 在抽查標準裡找的字, 設計值格式)
+SUB_ITEM_RULES: list[tuple[str, str, str]] = [
+    ("主筋", r"主筋", "bar"),
+    ("副筋", r"副筋", "bar"),
+    ("搭接長度", r"搭接", "cm"),
+    ("保護層", r"保護層", "cm"),
+    ("點焊網尺寸", r"點焊網尺寸", "mesh"),
+    ("墊塊", r"墊塊", "cm"),
+    ("寬度", r"完成之寬度|長\s*[×xX＊*]\s*寬|(?<![允許])寬度\s*[:：]", "dim"),
+    ("長度", r"完成之長度|長\s*[×xX＊*]\s*寬", "dim"),
+    ("高度", r"完成之高度|(?<![允許])高度\s*[:：]", "dim"),
+    ("厚度", r"完成之厚度|(?<![層允許])厚度\s*[:：]", "dim"),
+    ("斜長", r"斜長", "dim"),
+    ("斜率", r"斜率", "slope"),
+    ("繫材間距", r"繫材", "m_spacing"),
+]
+SUB_ITEM_FALLBACK = {
+    "鋼筋": ["主筋", "副筋", "搭接長度", "保護層"],
+    "模板": ["寬度", "長度", "高度"],
+    "點焊網": ["點焊網尺寸", "搭接長度", "墊塊"],
+}
+SUB_ITEM_TYPES = {name: kind for name, _pattern, kind in SUB_ITEM_RULES}
+BAR_SIZES = ["D10", "D13", "D16", "D19", "D22", "D25"]
+BAR_SPACINGS = ["10", "12.5", "15", "20", "25", "30"]
+MESH_SIZES = ["6mm*15cm*15cm", "9mm*15cm*15cm"]
+DIM_PREFIX = {"寬度": "寬=", "長度": "長=", "高度": "高=", "厚度": "厚=", "斜長": "斜長="}
+
+
+def form_item_rows_from_table(table, code: str = "") -> list[tuple[str, str]]:
+    """讀出單張抽查表每個「抽查工程項目」與它的「抽查標準」文字（同一項目多列時合併）。"""
+    rows = list(table._tbl.tr_lst)
+    start, end = 0, len(rows)
+    if code:
+        segments = record_form_segments(table)
+        for i, (seg_start, seg_code, _key) in enumerate(segments):
+            if seg_code == code:
+                start = seg_start
+                end = segments[i + 1][0] if i + 1 < len(segments) else len(rows)
+                break
+
+    found: dict[str, str] = {}
+    in_body = False
+    last_item = ""
+    for tr in rows[start:end]:
+        cells = _form_row_cells(tr)
+        joined = " ".join(cells)
+        if not in_body:
+            if _ITEM_HEADER_RE.search(joined):
+                in_body = True
+            continue
+        if _ITEM_END_RE.search(joined):
+            break
+        rest = [c for c in cells if not _ITEM_PHASE_RE.match(c.replace(" ", ""))]
+        if len(rest) < 2:
+            continue
+        item = _clean_form_item(rest[0])
+        if not item or len(item) > 25:
+            continue
+        standard = " ".join(rest[1:])
+        found[item] = (found.get(item, "") + " " + standard).strip() if item in found else standard
+        last_item = item
+    return list(found.items())
+
+
+def sub_items_from_standard(item: str, standard: str) -> list[str]:
+    """從抽查標準文字找出要量的細項（依出現順序）；找不到時依項目名稱給常見細項。"""
+    hits: list[tuple[int, str]] = []
+    for name, pattern, _kind in SUB_ITEM_RULES:
+        m = re.search(pattern, standard or "")
+        if m and name not in [h[1] for h in hits]:
+            hits.append((m.start(), name))
+    names = [name for _pos, name in sorted(hits, key=lambda h: h[0])]
+    if not names:
+        for keyword, defaults in SUB_ITEM_FALLBACK.items():
+            if keyword in item:
+                return list(defaults)
+    return names
+
+
+def sub_item_label(item: str, sub: str) -> str:
+    """接在檢查項目後面的字（使用者習慣的寫法），例如 鋼筋主筋間距、模板組立高度。"""
+    if "鋼筋" in item:
+        return {"主筋": "鋼筋主筋間距", "副筋": "鋼筋副筋間距", "搭接長度": "鋼筋搭接長度",
+                "保護層": "鋼筋保護層", "墊塊": "混凝土墊塊"}.get(sub, f"鋼筋{sub}")
+    if "模板" in item:
+        if sub == "繫材間距":
+            return "繫材間距"
+        return f"模板組立{sub}"
+    if "點焊網" in item:
+        return {"點焊網尺寸": "點焊網尺寸", "搭接長度": "點焊網搭接長度", "墊塊": "混凝土墊塊"}.get(sub, f"點焊網{sub}")
+    return {"主筋": "主筋間距", "副筋": "副筋間距", "墊塊": "混凝土墊塊"}.get(sub, sub)
+
+
+@st.cache_data(show_spinner=False, max_entries=256)
+def record_form_sub_items(template_path: str, label: str, _mtime: float = 0.0) -> dict[str, list[str]]:
+    """所選抽查表工項：{抽查項目: [細項…]}；讀不到就回傳空的（卡片改用原本的自由填寫）。"""
+    from docx import Document
+
+    try:
+        doc = Document(template_path)
+        row = pd.Series({
+            "抽查表工項": label,
+            "抽查表編號": record_work_item_code_from_label(label),
+            "抽查表名稱": record_work_item_name_from_label(label),
+        })
+        table = find_selected_record_table_in_doc(doc, row)
+        if table is None:
+            return {}
+        rows = form_item_rows_from_table(table, record_work_item_code_from_label(label))
+        return {item: sub_items_from_standard(item, standard) for item, standard in rows}
+    except Exception:
+        return {}
+
+
+def form_sub_items_for_label(label: str) -> dict[str, list[str]]:
+    path = record_template_path_from_label(label) if label else ""
+    if not path or not Path(path).exists():
+        return {}
+    return record_form_sub_items(path, label, Path(path).stat().st_mtime)
+
+
 # ---- 記憶（存在使用者自己的瀏覽器，下次打開還在） ----
 
 def _empty_memory() -> dict[str, Any]:
@@ -3634,6 +3757,76 @@ def _compose_item(keys: dict[str, str], form_items: list[str]) -> None:
     st.session_state[keys["last_item"]] = item
 
 
+def _append_to_item(keys: dict[str, str], text: str) -> None:
+    """把 text 接在檢查項目後面；換掉上次接上去的那段。"""
+    base = str(st.session_state.get(keys["item"]) or "").rstrip()
+    last = str(st.session_state.get(keys["last_item"]) or "")
+    if last and base.endswith(last):
+        base = base[: -len(last)].rstrip()
+    st.session_state[keys["item"]] = " ".join(part for part in (base, text) if part)
+    st.session_state[keys["last_item"]] = text
+
+
+def _on_check_item_picked(keys: dict[str, str]) -> None:
+    """換抽查項目：細項與設計值小工具清掉；沒有細項的項目直接把項目名稱接上去。"""
+    st.session_state[keys["sub"]] = None
+    for name in ("bar_d", "bar_s", "num", "unit", "mesh"):
+        st.session_state.pop(keys[name], None)
+    item = str(st.session_state.get(keys["check_item"]) or "").strip()
+    subs = form_sub_items_for_label(str(st.session_state.get(keys["template"]) or "")).get(item, [])
+    if item and not subs:
+        _append_to_item(keys, item)
+
+
+def _on_sub_item_picked(keys: dict[str, str]) -> None:
+    for name in ("bar_d", "bar_s", "num", "unit", "mesh"):
+        st.session_state.pop(keys[name], None)
+    item = str(st.session_state.get(keys["check_item"]) or "").strip()
+    sub = str(st.session_state.get(keys["sub"]) or "").strip()
+    if sub:
+        _append_to_item(keys, sub_item_label(item, sub))
+
+
+def _compose_design_from_sub(keys: dict[str, str]) -> None:
+    """依細項的格式組設計值，例如 D13@20cm、高=30cm、52cm、@1m、1:0.5。"""
+    sub = str(st.session_state.get(keys["sub"]) or "").strip()
+    kind = SUB_ITEM_TYPES.get(sub, "")
+    value = ""
+    if kind == "bar":
+        d, sp = st.session_state.get(keys["bar_d"]), st.session_state.get(keys["bar_s"])
+        if d and sp:
+            value = f"{d}@{sp}cm"
+    elif kind == "mesh":
+        value = str(st.session_state.get(keys["mesh"]) or "")
+    else:
+        number = str(st.session_state.get(keys["num"]) or "").strip()
+        if number:
+            if kind == "dim":
+                value = f"{DIM_PREFIX.get(sub, '')}{number}{st.session_state.get(keys['unit']) or 'cm'}"
+            elif kind == "m_spacing":
+                value = f"@{number}m"
+            elif kind == "slope":
+                value = f"1:{number}"
+            else:
+                value = f"{number}cm"
+    if value:
+        _set_design(keys, value)
+
+
+def design_mismatch_warning(sub: str, design: str) -> str:
+    """細項和設計值的寫法對不上時給提醒（不擋產出）。"""
+    design = str(design or "").strip()
+    kind = SUB_ITEM_TYPES.get(sub, "")
+    if not design or not kind:
+        return ""
+    is_bar = re.search(r"D\s*\d+\s*@", design, re.I) is not None
+    if kind == "bar" and not is_bar:
+        return f"細項是「{sub}」，設計值通常是 D13@20cm 這種寫法，請確認細項有沒有選錯。"
+    if kind != "bar" and is_bar:
+        return f"設計值像鋼筋間距（D13@20cm），但細項是「{sub}」，請確認細項有沒有選錯。"
+    return ""
+
+
 def _compose_design_from_preset(keys: dict[str, str]) -> None:
     value = str(st.session_state.get(keys["design_pick"]) or "").strip()
     if value:
@@ -3660,7 +3853,7 @@ def _on_same_toggled(keys: dict[str, str]) -> None:
 
 def _copy_previous_card(target: dict[str, str], source: dict[str, str]) -> None:
     """把上一張照片的工項、日期、檢查項目、設計值、實測值帶到這一張。"""
-    for name in ("template", "date", "item", "design", "actual", "same", "last_item"):
+    for name in ("template", "date", "item", "design", "actual", "same", "last_item", "check_item", "sub"):
         if source.get(name) in st.session_state:
             st.session_state[target[name]] = st.session_state[source[name]]
 
@@ -3676,6 +3869,13 @@ def card_widget_keys(key_base: str) -> dict[str, str]:
         "last_item": f"{key_base}_last_picked_item",
         "form_item": f"{key_base}_pick_form_item",
         "design_pick": f"{key_base}_pick_design",
+        "check_item": f"{key_base}_check_item",
+        "sub": f"{key_base}_sub_item",
+        "bar_d": f"{key_base}_bar_size",
+        "bar_s": f"{key_base}_bar_spacing",
+        "num": f"{key_base}_sub_number",
+        "unit": f"{key_base}_sub_unit",
+        "mesh": f"{key_base}_mesh_size",
     }
 
 
@@ -3789,32 +3989,88 @@ def render_photo_slot(edited: pd.DataFrame, row_idx: int, slot_key: str) -> pd.D
         picked_date = st.date_input("日期", key=keys["date"], **range_kwargs)
         date_value = date_to_roc_text(picked_date) if picked_date else ""
 
-        init_widget_state(keys["item"], str(row.get("檢查項目", "") or ""))
-        item_value = st.text_area("檢查項目", height=58, key=keys["item"])
+        # 照抽查表：選抽查項目 → 細項，細項的寫法接在檢查項目後面，設計值依細項格式填。
+        sub_map = form_sub_items_for_label(selected_template) if selected_template_path else {}
+        check_item = ""
+        sub_item = ""
+        if sub_map:
+            init_widget_state(keys["check_item"], str(row.get("抽查項目", "") or "") or None)
+            if st.session_state.get(keys["check_item"]) not in sub_map:
+                st.session_state[keys["check_item"]] = None
+            c_check, c_sub = st.columns(2, gap="small")
+            with c_check:
+                check_item = st.selectbox(
+                    "抽查項目", list(sub_map), index=None, placeholder="照抽查表選",
+                    key=keys["check_item"], on_change=_on_check_item_picked, args=(keys,),
+                ) or ""
+            sub_options = sub_map.get(check_item, [])
+            init_widget_state(keys["sub"], str(row.get("抽查細項", "") or "") or None)
+            if st.session_state.get(keys["sub"]) not in sub_options:
+                st.session_state[keys["sub"]] = None
+            with c_sub:
+                sub_item = st.selectbox(
+                    "細項", sub_options, index=None,
+                    placeholder="選細項" if sub_options else "這項沒有細項",
+                    disabled=not sub_options,
+                    format_func=lambda s, _item=check_item: sub_item_label(_item, s),
+                    key=keys["sub"], on_change=_on_sub_item_picked, args=(keys,),
+                ) or ""
 
-        # 快速填入（平常收起來）：項目接在檢查項目後面；常用設計值填入設計值。
-        form_items = form_items_for_label(selected_template) if selected_template_path else []
-        with st.expander("快速填入"):
-            st.selectbox(
-                "項目（接在檢查項目後面）",
-                merged_options([*ITEM_DETAIL_PRESETS, *form_items], list(get_memory().get("details", []))),
-                index=None,
-                placeholder="例如 鋼筋主筋間距",
-                accept_new_options=True,
-                key=keys["form_item"],
-                on_change=_compose_item,
-                args=(keys, form_items),
-            )
-            st.selectbox(
-                "常用設計值",
-                design_value_options(),
-                index=None,
-                placeholder="例如 D13@20cm",
-                accept_new_options=True,
-                key=keys["design_pick"],
-                on_change=_compose_design_from_preset,
-                args=(keys,),
-            )
+        init_widget_state(keys["item"], str(row.get("檢查項目", "") or ""))
+        item_value = st.text_area(
+            "檢查項目", height=58, key=keys["item"],
+            placeholder="先打位置，例如 0K+350 潛壩基礎；選細項後會自動接在後面" if sub_map else None,
+        )
+
+        sub_kind = SUB_ITEM_TYPES.get(sub_item, "")
+        if sub_kind == "bar":
+            c_d, c_s = st.columns(2, gap="small")
+            with c_d:
+                st.selectbox("∮ 號數", BAR_SIZES, index=None, placeholder="D13/D16",
+                             key=keys["bar_d"], on_change=_compose_design_from_sub, args=(keys,))
+            with c_s:
+                st.selectbox("@ 間距（cm）", BAR_SPACINGS, index=None, placeholder="20/25/30",
+                             key=keys["bar_s"], on_change=_compose_design_from_sub, args=(keys,))
+        elif sub_kind == "mesh":
+            st.selectbox("點焊網尺寸", MESH_SIZES, index=None, placeholder="選尺寸",
+                         key=keys["mesh"], on_change=_compose_design_from_sub, args=(keys,))
+        elif sub_kind == "dim":
+            c_n, c_u = st.columns([2, 1], gap="small")
+            with c_n:
+                st.text_input(f"{sub_item}（數字）", placeholder="例如 30",
+                              key=keys["num"], on_change=_compose_design_from_sub, args=(keys,))
+            with c_u:
+                st.selectbox("單位", ["cm", "m"], key=keys["unit"],
+                             on_change=_compose_design_from_sub, args=(keys,))
+        elif sub_kind:
+            unit_text = {"m_spacing": "每幾 m 一處", "slope": "1：多少"}.get(sub_kind, "cm")
+            st.text_input(f"{sub_item}（{unit_text}）", placeholder="只打數字",
+                          key=keys["num"], on_change=_compose_design_from_sub, args=(keys,))
+
+        # 快速填入（平常收起來）：只在這張抽查表讀不到項目時出現；項目接在檢查項目後面；常用設計值填入設計值。
+        form_items = form_items_for_label(selected_template) if selected_template_path and not sub_map else []
+        if not sub_map:
+            with st.expander("快速填入"):
+                st.selectbox(
+                    "項目（接在檢查項目後面）",
+                    merged_options([*ITEM_DETAIL_PRESETS, *form_items], list(get_memory().get("details", []))),
+                    index=None,
+                    placeholder="例如 鋼筋主筋間距",
+                    accept_new_options=True,
+                    key=keys["form_item"],
+                    on_change=_compose_item,
+                    args=(keys, form_items),
+                )
+                st.selectbox(
+                    "常用設計值",
+                    design_value_options(),
+                    index=None,
+                    placeholder="例如 D13@20cm",
+                    accept_new_options=True,
+                    key=keys["design_pick"],
+                    on_change=_compose_design_from_preset,
+                    args=(keys,),
+                )
 
         design_row = str(row.get("設計值", "") or "")
         actual_row = str(row.get("實測值", "") or "")
@@ -3835,6 +4091,10 @@ def render_photo_slot(edited: pd.DataFrame, row_idx: int, slot_key: str) -> pd.D
                 st.session_state[keys["actual"]] = design_value
             actual_value = st.text_input("實測值", key=keys["actual"], disabled=same_as_design)
 
+        mismatch = design_mismatch_warning(sub_item, design_value)
+        if mismatch:
+            st.warning(mismatch)
+
         if selected_template in ["請選擇抽查表工項", "請先匯入抽查紀錄表 Word"]:
             edited.loc[row_idx, "抽查表工項"] = ""
         else:
@@ -3848,6 +4108,9 @@ def render_photo_slot(edited: pd.DataFrame, row_idx: int, slot_key: str) -> pd.D
         edited.loc[row_idx, "檢查項目"] = item_value
         edited.loc[row_idx, "設計值"] = design_value
         edited.loc[row_idx, "實測值"] = actual_value
+        if sub_map or "抽查項目" in edited.columns:
+            edited.loc[row_idx, "抽查項目"] = check_item if sub_map else str(row.get("抽查項目", "") or "")
+            edited.loc[row_idx, "抽查細項"] = sub_item if sub_map else str(row.get("抽查細項", "") or "")
 
         if replacement is not None:
             replace_photo_in_row(edited, row_idx, replacement)
@@ -3894,11 +4157,57 @@ def render_photo_card_editor(df: pd.DataFrame, project: str = '', location: str 
             render_empty_photo_slot(f"blank_{pos}", project, location)
 
     render_slot_grid(total_slots, render_slot)
+    render_sub_item_coverage(edited)
 
     # fragment 局部重跑時，main 不一定會整段重跑；
     # 所以這裡直接把最新照片資料寫回 session_state。
     st.session_state["df"] = edited
     return edited
+
+
+def sub_item_coverage(edited: pd.DataFrame) -> list[dict[str, Any]]:
+    """
+    每天每個工項：有用到的抽查項目，抽查表上的細項各有幾張照片。
+    回傳 [{date, label, lines:[(文字, 張數)], flagged}]；沒有任何照片選抽查項目時回傳空清單。
+    """
+    if "抽查項目" not in edited.columns:
+        return []
+    groups: list[dict[str, Any]] = []
+    data = edited.fillna("")
+    used = data[(data["抽查項目"].astype(str) != "") & (data["抽查表工項"].astype(str) != "")]
+    for (date_text, label), part in used.groupby(["日期", "抽查表工項"], sort=False):
+        sub_map = form_sub_items_for_label(str(label))
+        lines: list[tuple[str, int]] = []
+        for item in dict.fromkeys(part["抽查項目"].astype(str)):
+            subs = sub_map.get(item, [])
+            if not subs:
+                continue
+            item_rows = part[part["抽查項目"].astype(str) == item]
+            for sub in subs:
+                lines.append((sub_item_label(item, sub), int((item_rows["抽查細項"].astype(str) == sub).sum())))
+        if lines:
+            flagged = any(n == 0 for _t, n in lines)
+            groups.append({"date": str(date_text), "label": str(label), "lines": lines, "flagged": flagged})
+    return groups
+
+
+def render_sub_item_coverage(edited: pd.DataFrame) -> None:
+    groups = sub_item_coverage(edited)
+    if not groups:
+        return
+    flagged = any(g["flagged"] for g in groups)
+    title = "細項對照：有細項沒照片或重複，請確認有沒有標錯" if flagged else "細項對照：抽查表上的細項都有照片"
+    with st.expander(title, expanded=flagged):
+        st.caption("只是提醒，不會擋產出。某項 2 張、另一項 0 張時，常常是其中一張細項選錯。")
+        for g in groups:
+            st.markdown(f"**{g['date'] or '未選日期'}　{g['label']}**")
+            for text, count in g["lines"]:
+                if count == 0:
+                    st.markdown(f"- {text}：:orange[還沒有照片]")
+                elif count >= 2 and g["flagged"]:
+                    st.markdown(f"- {text}：:orange[{count} 張]")
+                else:
+                    st.markdown(f"- {text}：{count} 張")
 
 
 def set_last_generated_words(
